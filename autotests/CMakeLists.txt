@@ -54,3 +54,11 @@ target_link_libraries(utilstest_bin PRIVATE Qt::Test Qt::Gui Qt::Concurrent)
 ecm_mark_as_test(utilstest_bin)
 add_test(NAME utilstest COMMAND utilstest_bin)
 set_tests_properties(utilstest PROPERTIES TIMEOUT 10)
+
+add_executable(annotationdocumenttest_bin
+    annotationdocumenttest.cpp
+)
+target_link_libraries(annotationdocumenttest_bin PRIVATE Qt::Test Qt::Gui KQuickImageEditor)
+ecm_mark_as_test(annotationdocumenttest_bin)
+add_test(NAME annotationdocumenttest COMMAND annotationdocumenttest_bin)
+set_tests_properties(annotationdocumenttest PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

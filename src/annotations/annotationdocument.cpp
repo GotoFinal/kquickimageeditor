@@ -354,10 +354,9 @@ void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, flo
     if (!changeColorMatrix && !changeGamma) {
         return;
     }
-    // NOTE: the order of arguments for operator* is important.
-    // With a different order, the wrong scale/shear would be applied to translations.
     if (changeColorMatrix) {
-        colorMatrix = colorMatrix * matrix;
+        // The new adjustment changes the colors that the earlier ones made.
+        colorMatrix = matrix * colorMatrix;
     }
     if (changeGamma) {
         gammaAdjustment = gammaAdjustment * gamma;
@@ -403,8 +402,6 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
     if (!changeColorMatrix && !changeGamma) {
         return;
     }
-    // NOTE: the order of arguments for operator* is important.
-    // With a different order, the wrong components will be applied.
     auto newItem = std::make_shared<HistoryItem>();
     auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, gamma);
     const auto &undoList = d->history.undoList();
