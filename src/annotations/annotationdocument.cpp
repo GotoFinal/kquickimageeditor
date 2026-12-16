@@ -710,8 +710,19 @@ void AnnotationDocument::undo()
             d->setCanvas(UtilsNS::deviceIndependentRect(d->baseImage), d->imageDpr);
         }
     }
-    if (auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
-        d->setColorAdjustment(colorAdjustment->matrix.inverted(), 1.0f / colorAdjustment->gamma);
+    if (std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
+        // Redone from the start because matrices like a full desaturation have no inverse.
+        d->colorMatrix = {};
+        d->gammaAdjustment = 1.0f;
+        for (const auto &item : undoList | std::views::take(undoCount - 1)) {
+            if (!item) {
+                continue;
+            }
+            if (const auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(item->traits())) {
+                d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->gamma);
+            }
+        }
+        d->setRepaintRegion();
     }
     if (currentItem == d->selectedItemWrapper->d->selectedItem.lock()) {
         if (prevItem && currentItem->hasParent() && (prevItem == currentItem->parent())) {
