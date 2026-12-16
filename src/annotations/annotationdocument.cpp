@@ -60,7 +60,7 @@ struct UpdateImages {
         }
         // No-op if same colorspace. Ensures the correct colorspace is always used.
         d->baseImageCache.setColorSpace(d->colorSpace.isValidTarget() ? d->colorSpace : UtilsNS::imageColorSpace(d->baseImage));
-        ColorAdjustment::adjust(d->baseImageCache, d->colorMatrix, d->gammaAdjustment);
+        ColorAdjustment::adjust(d->baseImageCache, d->colorMatrix, d->gammaAdjustment, d->tone);
         // Some types of annotations like Highlight, Blur and Pixelate will have
         // to be repainted when the base image cache changes.
         const bool updateAnnotations = std::ranges::any_of(d->history.undoList(), [](const HistoryItem::const_shared_ptr &item) {
@@ -283,6 +283,7 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     d->baseImage.setColorSpace(baseCS);
     d->colorMatrix = {};
     d->gammaAdjustment = 1.0f;
+    d->tone = {};
     d->colorSpace = baseCS;
     d->setCanvas(UtilsNS::deviceIndependentRect(image), image.devicePixelRatio(), QTransform{});
 }
@@ -462,13 +463,14 @@ void AnnotationDocument::straighten(qreal degrees)
     d->setCanvas(newCanvasRect, dpr, newTransform);
 }
 
-void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, float gamma)
+void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, float gamma, const ColorAdjustment::Tone &toneChange)
 {
     const bool changeColorMatrix = !matrix.isIdentity();
     const bool changeGamma = ColorAdjustment::isValidGammaAdjustment(gamma);
-    if (!changeColorMatrix && !changeGamma) {
+    if (!changeColorMatrix && !changeGamma && toneChange.isIdentity()) {
         return;
     }
+    tone = tone + toneChange;
     if (changeColorMatrix) {
         // The new adjustment changes the colors that the earlier ones made.
         colorMatrix = matrix * colorMatrix;
@@ -482,7 +484,7 @@ void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, flo
     setRepaintRegion();
 }
 
-void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal gamma)
+void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal gamma, qreal shadows, qreal highlights, qreal vignette)
 {
     // fix or optimize if necessary
     const QMatrix4x4 matrix = [&]() -> QMatrix4x4 {
@@ -512,13 +514,14 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
         }
         return matrixArg;
     }();
+    const ColorAdjustment::Tone tone{float(shadows), float(highlights), float(vignette)};
     const bool changeColorMatrix = !matrix.isIdentity();
     const bool changeGamma = ColorAdjustment::isValidGammaAdjustment(gamma);
-    if (!changeColorMatrix && !changeGamma) {
+    if (!changeColorMatrix && !changeGamma && tone.isIdentity()) {
         return;
     }
     auto newItem = std::make_shared<HistoryItem>();
-    auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, gamma);
+    auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, gamma, tone);
     const auto &undoList = d->history.undoList();
     for (const auto &item : undoList | std::views::reverse) {
         if (!item) {
@@ -530,7 +533,7 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
         }
     }
     d->addItem(newItem);
-    d->setColorAdjustment(colorAdjustment.matrix, colorAdjustment.gamma);
+    d->setColorAdjustment(colorAdjustment.matrix, colorAdjustment.gamma, colorAdjustment.tone);
 }
 
 QVariantMap AnnotationDocument::autoColorAdjustment(qreal strength) const
@@ -864,12 +867,13 @@ void AnnotationDocument::undo()
         // Redone from the start because matrices like a full desaturation have no inverse.
         d->colorMatrix = {};
         d->gammaAdjustment = 1.0f;
+        d->tone = {};
         for (const auto &item : undoList | std::views::take(undoCount - 1)) {
             if (!item) {
                 continue;
             }
             if (const auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(item->traits())) {
-                d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->gamma);
+                d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->gamma, colorAdjustment->tone);
             }
         }
         d->setRepaintRegion();
@@ -919,7 +923,7 @@ void AnnotationDocument::redo()
         d->setCanvas(Traits::geometryPathBounds(nextItem->traits()), d->imageDpr);
     }
     if (auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(nextItem->traits())) {
-        d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->gamma);
+        d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->gamma, colorAdjustment->tone);
     }
     if (currentItem && currentItem == d->selectedItemWrapper->d->selectedItem) {
         if (nextItem == currentItem->child()) {

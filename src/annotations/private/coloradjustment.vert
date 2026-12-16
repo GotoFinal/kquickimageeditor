@@ -10,6 +10,10 @@ layout(location = 0) out vec2 texCoord;
 layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     mat4 colorMatrix;
+    // Shadows, highlights and vignette, see ColorAdjustment::Tone.
+    vec4 tone;
+    // The part of the image in the texture: x, y, width and height in fractions of the image.
+    vec4 imageRect;
     float gamma;
     float qt_Opacity;
 };

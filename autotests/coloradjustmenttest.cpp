@@ -20,6 +20,9 @@ private Q_SLOTS:
     void test();
     void testMatchesReference_data();
     void testMatchesReference();
+    void testToneCurve();
+    void testToneKeepsHue();
+    void testVignette();
 };
 
 void ColorAdjustmentTest::test()
@@ -221,6 +224,69 @@ void ColorAdjustmentTest::testMatchesReference()
         }
     }
     QVERIFY2(worst <= tolerance, qPrintable(QString::number(worst)));
+}
+
+void ColorAdjustmentTest::testToneCurve()
+{
+    using ColorAdjustment::Tone;
+    using ColorAdjustment::toneLuminance;
+    for (const float luminance : {0.0f, 0.01f, 0.2f, 0.5f, 1.0f}) {
+        QCOMPARE_LT(std::abs(toneLuminance(luminance, Tone{}) - luminance), 1e-6f);
+    }
+
+    QCOMPARE_GT(toneLuminance(0.01f, Tone{.shadows = 1}), 0.03f);
+    QCOMPARE_LT(toneLuminance(0.01f, Tone{.shadows = -1}), 0.005f);
+    QCOMPARE_GT(toneLuminance(0.6f, Tone{.highlights = 1}), 0.7f);
+    QCOMPARE_LT(toneLuminance(0.6f, Tone{.highlights = -1}), 0.5f);
+    // Black and white stay where they are.
+    for (const Tone tone : {Tone{.shadows = 1}, Tone{.shadows = -1}, Tone{.highlights = 1}, Tone{.highlights = -1}}) {
+        QCOMPARE(toneLuminance(0, tone), 0);
+        QCOMPARE_LT(std::abs(toneLuminance(1, tone) - 1), 1e-6f);
+    }
+
+    for (const float shadows : {-2.0f, -1.0f, 1.0f, 2.0f}) {
+        for (const float highlights : {-2.0f, -1.0f, 1.0f, 2.0f}) {
+            float previous = 0;
+            for (int i = 0; i <= 1000; ++i) {
+                const float luminance = toneLuminance(i / 1000.0f, Tone{shadows, highlights, 0});
+                QCOMPARE_GE(luminance, previous);
+                previous = luminance;
+            }
+        }
+    }
+}
+
+void ColorAdjustmentTest::testToneKeepsHue()
+{
+    QImage image(1, 1, QImage::Format_RGBA32FPx4);
+    image.setColorSpace(QColorSpace::SRgbLinear);
+    auto pixel = reinterpret_cast<QRgbaFloat32 *>(image.bits());
+    *pixel = {0.04f, 0.02f, 0.01f, 1};
+    ColorAdjustment::adjust(image, {}, 1, ColorAdjustment::Tone{.shadows = 1});
+
+    QCOMPARE_GT(pixel->r, 0.04f);
+    QCOMPARE_LT(std::abs(pixel->g / pixel->r - 0.5f), 1e-6f);
+    QCOMPARE_LT(std::abs(pixel->b / pixel->r - 0.25f), 1e-6f);
+}
+
+void ColorAdjustmentTest::testVignette()
+{
+    QImage image(101, 51, QImage::Format_RGB32);
+    image.fill(QColor(128, 128, 128));
+    image.setColorSpace(QColorSpace::SRgb);
+    QImage darkened = image;
+    ColorAdjustment::adjust(darkened, {}, 1, ColorAdjustment::Tone{.vignette = -1});
+    QImage lightened = image;
+    ColorAdjustment::adjust(lightened, {}, 1, ColorAdjustment::Tone{.vignette = 1});
+
+    QCOMPARE(darkened.pixelColor(50, 25), image.pixelColor(50, 25));
+    QCOMPARE(lightened.pixelColor(50, 25), image.pixelColor(50, 25));
+    for (const QPoint corner : {QPoint(0, 0), QPoint(100, 0), QPoint(0, 50), QPoint(100, 50)}) {
+        QCOMPARE_LT(darkened.pixelColor(corner).red(), 70);
+        QCOMPARE_GT(lightened.pixelColor(corner).red(), 200);
+    }
+    QCOMPARE(darkened.pixelColor(0, 0), darkened.pixelColor(100, 50));
+    QCOMPARE_LT(darkened.pixelColor(0, 0).red(), darkened.pixelColor(0, 25).red());
 }
 
 QTEST_GUILESS_MAIN(ColorAdjustmentTest)

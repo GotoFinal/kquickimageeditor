@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "coloradjustment.h"
+
 #include <QBrush>
 #include <QColorSpace>
 #include <QColorTransform>
@@ -346,6 +348,7 @@ struct ColorAdjustment {
     QMatrix4x4 matrix;
     // A gamma adjustment to be applied in a linear colorspace
     float gamma = 1.0f;
+    ::ColorAdjustment::Tone tone;
 };
 }
 

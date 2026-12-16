@@ -28,6 +28,7 @@ private Q_SLOTS:
     void testRectangleOnStraightenedImage();
     void testStraightenToCurrentAngle();
     void testGrayImage();
+    void testToneUndoRedo();
     void testSingularColorMatrixUndo();
     void testColorAdjustmentOrder();
     void testToolOptionsFollowTypeChange();
@@ -291,6 +292,30 @@ void AnnotationDocumentTest::testGrayImage()
     QCOMPARE(rendered.colorSpace().colorModel(), QColorSpace::ColorModel::Rgb);
     QCOMPARE(rendered.pixelColor(10, 10), QColor(100, 100, 100));
     QVERIFY(!document.autoColorAdjustment()[u"matrix"_s].value<QMatrix4x4>().isIdentity());
+}
+
+void AnnotationDocumentTest::testToneUndoRedo()
+{
+    QImage image(ImageSize, QImage::Format_RGB32);
+    image.fill(QColor(40, 40, 40));
+    image.setColorSpace(QColorSpace::SRgb);
+    AnnotationDocument document;
+    document.setBaseImage(image);
+
+    document.applyColorAdjustment({}, 1, 1, 0, 0);
+    QCOMPARE(document.undoStackDepth(), 1);
+    const int lifted = document.renderToImage().pixelColor(200, 150).red();
+    QCOMPARE_GT(lifted, 60);
+
+    document.applyColorAdjustment({}, 1, 0, 0, -1);
+    QCOMPARE_LT(document.renderToImage().pixelColor(0, 0).red(), lifted);
+
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(0, 0).red(), lifted);
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(200, 150), QColor(40, 40, 40));
+    document.redo();
+    QCOMPARE(document.renderToImage().pixelColor(200, 150).red(), lifted);
 }
 
 void AnnotationDocumentTest::testSingularColorMatrixUndo()

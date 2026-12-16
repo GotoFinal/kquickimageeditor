@@ -14,6 +14,7 @@
 #include <QtConcurrentMap>
 
 #include <array>
+#include <numbers>
 #include <vector>
 
 using namespace UtilsNS;
@@ -57,10 +58,53 @@ std::array<Curve, 3> sampleCurves(size_t size, auto &&map)
     }
     return curves;
 }
+
+float shadowCurve(float lightness, float shadows)
+{
+    const float weight = (1 - lightness) * (1 - lightness);
+    return lightness + (std::pow(lightness, std::exp2(-shadows)) - lightness) * weight;
+}
+
+// The fraction of the light that a full vignette takes away in the corners.
+constexpr float MaxVignetteDarkening = 0.8f;
+// How far towards white a full lightening vignette takes the corners.
+constexpr float MaxVignetteLightening = 0.6f;
+
+void vignetteColor(QRgbaFloat32 &color, float vignette, float weight)
+{
+    if (vignette < 0) {
+        const float scale = std::max(1 + vignette * MaxVignetteDarkening * weight, 0.0f);
+        color.r *= scale;
+        color.g *= scale;
+        color.b *= scale;
+    } else {
+        const float amount = std::min(vignette * MaxVignetteLightening * weight, 1.0f);
+        color.r += (1 - color.r) * amount;
+        color.g += (1 - color.g) * amount;
+        color.b += (1 - color.b) * amount;
+    }
+}
+}
+
+float toneLuminance(float luminance, const Tone &tone)
+{
+    // The curves work on a perceptual lightness, close to CIE L*.
+    float lightness = std::cbrt(std::clamp(luminance, 0.0f, 1.0f));
+    lightness = shadowCurve(lightness, tone.shadows);
+    lightness = 1 - shadowCurve(1 - lightness, -tone.highlights);
+    return lightness * lightness * lightness;
+}
+
+float vignetteWeight(float x, float y)
+{
+    // 0 in the middle, 1 in the corners.
+    const float distance = std::hypot(x - 0.5f, y - 0.5f) * std::numbers::sqrt2_v<float>;
+    const float t = std::clamp((distance - 0.4f) / 0.6f, 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
 }
 
 template<MatrixFlag_ut MF, bool AdjustGamma, bool ConvertColorSpace>
-void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTransform toLinear, QColorTransform toOriginal)
+void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, const Tone &tone, QColorTransform toLinear, QColorTransform toOriginal)
 {
     QList<QRgb> colorTable = image.colorTable();
     const bool isIndexed = !colorTable.empty();
@@ -118,6 +162,41 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
                 return color;
             });
         }
+        const bool applyLuminanceTone = !Utils::fuzzyIsNull<float>(tone.shadows) || !Utils::fuzzyIsNull<float>(tone.highlights);
+        // A color table has no positions.
+        const bool applyVignette = !Utils::fuzzyIsNull<float>(tone.vignette) && !isIndexed;
+        Curve toneCurve;
+        if (applyLuminanceTone) {
+            toneCurve.values.resize(EncodeTableSize);
+            for (size_t i = 0; i < EncodeTableSize; ++i) {
+                toneCurve.values[i] = toneLuminance(float(i) / (EncodeTableSize - 1), tone);
+            }
+        }
+        const size_t width = image.width();
+        const float invWidth = _1 / image.width();
+        const float invHeight = _1 / image.height();
+        auto applyTone = [&](RGBA_t &color, size_t pixel) {
+            if (!applyLuminanceTone && !applyVignette) {
+                return;
+            }
+            color.r = std::clamp(color.r, _0, _1);
+            color.g = std::clamp(color.g, _0, _1);
+            color.b = std::clamp(color.b, _0, _1);
+            if (applyLuminanceTone) {
+                const M_t luminance = LuminanceWeights[0] * color.r + LuminanceWeights[1] * color.g + LuminanceWeights[2] * color.b;
+                if (luminance > _0) {
+                    const M_t scale = toneCurve(luminance) / luminance;
+                    color.r = std::min(color.r * scale, _1);
+                    color.g = std::min(color.g * scale, _1);
+                    color.b = std::min(color.b * scale, _1);
+                }
+            }
+            if (applyVignette) {
+                const float x = (pixel % width + 0.5f) * invWidth;
+                const float y = (pixel / width + 0.5f) * invHeight;
+                vignetteColor(color, tone.vignette, vignetteWeight(x, y));
+            }
+        };
         auto forEachRange = [&](auto &&process) {
             const size_t pixelCount = totalChannels / Info::channelCount;
             std::vector<std::pair<size_t, size_t>> ranges;
@@ -156,6 +235,11 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
                         const auto [x, w] = mapMatVecXW(matrix, VecXW<M_t>{color, _1});
                         // clamp before applying gamma to match the preview shader's logic
                         color = std::clamp(x / w, _0, _1);
+                    }
+                    if (applyLuminanceTone || applyVignette) {
+                        RGBA_t rgba{color, color, color, _1};
+                        applyTone(rgba, i);
+                        color = (rgba.r + rgba.g + rgba.b) / _3;
                     }
                     if constexpr (encodeWithCurves) {
                         color = (encode[0](color) + encode[1](color) + encode[2](color)) / _3;
@@ -238,6 +322,7 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
                         color.g = std::clamp(color.g, _0, _1);
                         color.b = std::clamp(color.b, _0, _1);
                     }
+                    applyTone(color, i.a / Info::channelCount);
                     if constexpr (encodeWithCurves) {
                         color.r = encode[0](color.r);
                         color.g = encode[1](color.g);
@@ -313,12 +398,17 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
 
 void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma)
 {
+    adjust(image, matrix, gamma, Tone{});
+}
+
+void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma, const Tone &tone)
+{
     if (image.isNull()) {
         return;
     }
     const bool applyMatrix = !matrix.isIdentity();
     const bool applyGamma = isValidGammaAdjustment(gamma);
-    if (!applyMatrix && !applyGamma) {
+    if (!applyMatrix && !applyGamma && tone.isIdentity()) {
         return;
     }
     const auto originalColorSpace = [&]() -> QColorSpace {
@@ -342,23 +432,23 @@ void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma)
     const bool translationFlag = generalFlag || m4x4Flags.testFlag(QMatrix4x4::Translation);
     auto execMatrixFlags = [&]<bool AdjustGamma, bool ConvertColorSpace> {
         if (!applyMatrix) {
-            execTransform<MF_Identity, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Identity, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (generalFlag) {
-            execTransform<MF_General, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_General, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (translationFlag && scaleFlag && rotationFlag) {
-            execTransform<MF_Translation | MF_Scale | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Translation | MF_Scale | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (translationFlag && scaleFlag) {
-            execTransform<MF_Translation | MF_Scale, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Translation | MF_Scale, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (translationFlag && rotationFlag) {
-            execTransform<MF_Translation | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Translation | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (scaleFlag && rotationFlag) {
-            execTransform<MF_Scale | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Scale | MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (translationFlag) {
-            execTransform<MF_Translation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Translation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (scaleFlag) {
-            execTransform<MF_Scale, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Scale, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         } else if (rotationFlag) {
-            execTransform<MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, toLinear, toOriginal);
+            execTransform<MF_Rotation, AdjustGamma, ConvertColorSpace>(image, matrix, gamma, tone, toLinear, toOriginal);
         }
     };
     if (applyGamma) {

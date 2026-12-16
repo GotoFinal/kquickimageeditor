@@ -230,8 +230,12 @@ public:
      * If \a{gamma} is close to or less than 0 or close to 1 (see the \c{float}
      * variant of \c{qFuzzyIsNull} and \c{qFuzzyCompare}), a new gamma will not
      * be applied.
+     *
+     * \a{shadows}, \a{highlights} and \a{vignette} go from -1 to 1 and lighten
+     * or darken the dark parts, the bright parts and the corners of the image.
+     * They add up with earlier ones and apply after the matrix and before the gamma.
      */
-    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &matrix, qreal gamma = 1.0f);
+    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &matrix, qreal gamma = 1.0f, qreal shadows = 0, qreal highlights = 0, qreal vignette = 0);
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()

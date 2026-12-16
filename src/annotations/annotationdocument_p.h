@@ -72,6 +72,7 @@ public:
     // The row order is red, green, blue, perspective/attenuation.
     QMatrix4x4 colorMatrix;
     float gammaAdjustment = 1.0f;
+    ColorAdjustment::Tone tone;
     // The full auto enhance adjustment for the canvas base image with this cache key.
     qint64 autoEnhanceCacheKey = 0;
     AutoEnhance::Adjustment autoEnhance;
@@ -135,7 +136,7 @@ public:
     // Make item the child of the last item with a transform.
     void relateToLastTransform(const HistoryItem::shared_ptr &item) const;
 
-    void setColorAdjustment(const QMatrix4x4 &matrix, float gamma);
+    void setColorAdjustment(const QMatrix4x4 &matrix, float gamma, const ColorAdjustment::Tone &tone);
 
     HistoryItem::shared_ptr popCurrentItem();
 

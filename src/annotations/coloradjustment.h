@@ -9,6 +9,8 @@
 #include <QMetaEnum>
 #include <QtCompilerDetection>
 
+#include <array>
+
 namespace ColorAdjustment
 {
 constexpr bool isValidGammaAdjustment(auto gamma)
@@ -49,4 +51,52 @@ source code of `QMatrix4x4::map(const QVector3D &point)` to understand how `w4`
 works with RGB channels.
 */
 void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma = 1.0f);
+
+/**
+Changes to the tones of an image that a matrix can't express, applied in a
+linear colorspace after the matrix and before the gamma. Each typically goes
+from -1 to 1, and adjustments made one after another add up.
+*/
+struct Tone {
+    // Lightens or darkens the dark parts of the image.
+    float shadows = 0;
+    // Lightens or darkens the bright parts of the image.
+    float highlights = 0;
+    // Lightens or darkens the image towards its corners.
+    float vignette = 0;
+
+    bool isIdentity() const
+    {
+        return Utils::fuzzyIsNull<float>(shadows) && Utils::fuzzyIsNull<float>(highlights) && Utils::fuzzyIsNull<float>(vignette);
+    }
+    Tone operator+(const Tone &other) const
+    {
+        return {shadows + other.shadows, highlights + other.highlights, vignette + other.vignette};
+    }
+    Tone operator-() const
+    {
+        return {-shadows, -highlights, -vignette};
+    }
+    bool operator==(const Tone &) const = default;
+};
+
+// The weights of red, green and blue in the luminance of a linear color.
+constexpr std::array<float, 3> LuminanceWeights{0.2126f, 0.7152f, 0.0722f};
+
+/**
+The luminance that @p luminance, from 0 to 1, gets from the shadows and
+highlights of @p tone. coloradjustment.frag has the same curve.
+*/
+float toneLuminance(float luminance, const Tone &tone);
+
+/**
+How much of the vignette applies at @p x and @p y, both from 0 to 1 across the
+image. coloradjustment.frag has the same function.
+*/
+float vignetteWeight(float x, float y);
+
+/**
+Apply @p tone after @p matrix and before @p gamma.
+*/
+void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma, const Tone &tone);
 }

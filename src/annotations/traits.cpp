@@ -73,7 +73,7 @@ bool Traits::Meta::Transform::isValid() const
 }
 bool Traits::Meta::ColorAdjustment::isValid() const
 {
-    return !matrix.isIdentity() || ::ColorAdjustment::isValidGammaAdjustment(gamma);
+    return !matrix.isIdentity() || ::ColorAdjustment::isValidGammaAdjustment(gamma) || !tone.isIdentity();
 }
 
 // Stroke
@@ -771,6 +771,7 @@ QDebug operator<<(QDebug debug, const Traits::Meta::ColorAdjustment &trait)
     debug << (const void *)&trait;
     debug << ",\n    matrix=" << QDebug::toString(trait.matrix).remove(u'\n');
     debug << ",\n    gamma=" << trait.gamma;
+    debug << ",\n    shadows=" << trait.tone.shadows << ", highlights=" << trait.tone.highlights << ", vignette=" << trait.tone.vignette;
     debug << ')';
     return debug;
 }

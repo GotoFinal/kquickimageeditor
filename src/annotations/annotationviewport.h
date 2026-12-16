@@ -90,6 +90,18 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationViewport : public QQuickItem
     */
     Q_PROPERTY(qreal gammaAdjustment READ gammaAdjustment WRITE setGammaAdjustment NOTIFY gammaAdjustmentChanged)
 
+    /*!
+    \qmlproperty real AnnotationViewport::shadowsAdjustment
+    \qmlproperty real AnnotationViewport::highlightsAdjustment
+    \qmlproperty real AnnotationViewport::vignetteAdjustment
+
+    \brief Previews the tone changes of AnnotationDocument::applyColorAdjustment().
+    Each goes from -1 to 1, and 0 does nothing.
+    */
+    Q_PROPERTY(qreal shadowsAdjustment READ shadowsAdjustment WRITE setShadowsAdjustment NOTIFY toneAdjustmentChanged)
+    Q_PROPERTY(qreal highlightsAdjustment READ highlightsAdjustment WRITE setHighlightsAdjustment NOTIFY toneAdjustmentChanged)
+    Q_PROPERTY(qreal vignetteAdjustment READ vignetteAdjustment WRITE setVignetteAdjustment NOTIFY toneAdjustmentChanged)
+
 public:
     explicit AnnotationViewport(QQuickItem *parent = nullptr);
     ~AnnotationViewport() noexcept override;
@@ -119,6 +131,13 @@ public:
     qreal gammaAdjustment() const;
     void setGammaAdjustment(qreal gamma);
 
+    qreal shadowsAdjustment() const;
+    void setShadowsAdjustment(qreal shadows);
+    qreal highlightsAdjustment() const;
+    void setHighlightsAdjustment(qreal highlights);
+    qreal vignetteAdjustment() const;
+    void setVignetteAdjustment(qreal vignette);
+
 Q_SIGNALS:
     void viewportRectChanged();
     void documentChanged();
@@ -130,6 +149,7 @@ Q_SIGNALS:
     void hoveredMousePathChanged();
     void colorMatrixChanged();
     void gammaAdjustmentChanged();
+    void toneAdjustmentChanged();
 
 protected:
     void hoverEnterEvent(QHoverEvent *event) override;

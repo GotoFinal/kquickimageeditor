@@ -41,14 +41,22 @@ struct UniformData {
         None = 0,
         ColorMatrix = 1,
         Gamma = 1 << 1,
+        Tone = 1 << 2,
+        ImageRect = 1 << 3,
     };
     Q_DECLARE_FLAGS(DirtyFlags, DirtyFlag)
     static constexpr DataInfo qt_Matrix_info{0uz, sizeof(QMatrix4x4Data)};
     static constexpr DataInfo colorMatrix_info{qt_Matrix_info.offet + qt_Matrix_info.size, sizeof(QMatrix4x4Data)};
-    static constexpr DataInfo gamma_info{colorMatrix_info.offet + colorMatrix_info.size, sizeof(float)};
+    static constexpr DataInfo tone_info{colorMatrix_info.offet + colorMatrix_info.size, sizeof(QVector4D)};
+    static constexpr DataInfo imageRect_info{tone_info.offet + tone_info.size, sizeof(QVector4D)};
+    static constexpr DataInfo gamma_info{imageRect_info.offet + imageRect_info.size, sizeof(float)};
     static constexpr DataInfo qt_Opacity_info{gamma_info.offet + gamma_info.size, sizeof(float)};
 
     QMatrix4x4 colorMatrix;
+    // Shadows, highlights and vignette.
+    QVector4D tone;
+    // The part of the canvas in the texture, in fractions of the canvas size: x, y, width, height.
+    QVector4D imageRect{0, 0, 1, 1};
     float gamma = 1.0f;
     // For keeping track of which data changed
     DirtyFlags dirtyFlags = DirtyFlag::None;
@@ -99,6 +107,14 @@ public:
         if (auto diff = uniformData->gamma - other->uniformData->gamma; diff != 0) {
             return diff < 0 ? -1 : 1;
         }
+        for (int i = 0; i < 4; ++i) {
+            if (auto diff = uniformData->tone[i] - other->uniformData->tone[i]; diff != 0) {
+                return diff < 0 ? -1 : 1;
+            }
+            if (auto diff = uniformData->imageRect[i] - other->uniformData->imageRect[i]; diff != 0) {
+                return diff < 0 ? -1 : 1;
+            }
+        }
         auto diffMatrix = uniformData->colorMatrix - other->uniformData->colorMatrix;
         auto matrixData = diffMatrix.constData();
         for (int i = 0; i < 16; ++i) {
@@ -139,6 +155,14 @@ bool BaseImageMaterialShader::updateUniformData(RenderState &state, QSGMaterial 
                    &baseImageMaterial->uniformData->gamma,
                    UniformData::gamma_info.size);
             dirty.setFlag(UniformData::DirtyFlag::Gamma, false);
+        }
+        if (materialChanged || dirty.testFlag(UniformData::DirtyFlag::Tone)) {
+            memcpy(uniformData + UniformData::tone_info.offet, &baseImageMaterial->uniformData->tone, UniformData::tone_info.size);
+            dirty.setFlag(UniformData::DirtyFlag::Tone, false);
+        }
+        if (materialChanged || dirty.testFlag(UniformData::DirtyFlag::ImageRect)) {
+            memcpy(uniformData + UniformData::imageRect_info.offet, &baseImageMaterial->uniformData->imageRect, UniformData::imageRect_info.size);
+            dirty.setFlag(UniformData::DirtyFlag::ImageRect, false);
         }
         changed = true;
     }
@@ -297,6 +321,8 @@ public:
     void setAnyPressed();
     void setHoveredMousePath(const QPainterPath &path);
     void setCursorForToolType();
+    // Sets shadows, highlights or vignette, by their index in UniformData::tone.
+    void setTone(int index, qreal value);
 };
 
 QPointF AnnotationViewportPrivate::inputOffset() const
@@ -565,6 +591,7 @@ void AnnotationViewport::setColorMatrix(const QMatrix4x4 &matrix)
     }
     d->uniformData->colorMatrix = matrix;
     d->uniformData->dirtyFlags.setFlag(UniformData::DirtyFlag::ColorMatrix, true);
+    update();
     Q_EMIT colorMatrixChanged();
 }
 
@@ -583,7 +610,49 @@ void AnnotationViewport::setGammaAdjustment(qreal gammaAdjustment)
     }
     d->uniformData->gamma = inv;
     d->uniformData->dirtyFlags.setFlag(UniformData::DirtyFlag::Gamma, true);
+    update();
     Q_EMIT gammaAdjustmentChanged();
+}
+
+qreal AnnotationViewport::shadowsAdjustment() const
+{
+    return d->uniformData->tone.x();
+}
+
+void AnnotationViewport::setShadowsAdjustment(qreal shadows)
+{
+    d->setTone(0, shadows);
+}
+
+qreal AnnotationViewport::highlightsAdjustment() const
+{
+    return d->uniformData->tone.y();
+}
+
+void AnnotationViewport::setHighlightsAdjustment(qreal highlights)
+{
+    d->setTone(1, highlights);
+}
+
+qreal AnnotationViewport::vignetteAdjustment() const
+{
+    return d->uniformData->tone.z();
+}
+
+void AnnotationViewport::setVignetteAdjustment(qreal vignette)
+{
+    d->setTone(2, vignette);
+}
+
+void AnnotationViewportPrivate::setTone(int index, qreal value)
+{
+    if (!std::isfinite(value) || Utils::fuzzyCompareF32(uniformData->tone[index], value)) {
+        return;
+    }
+    uniformData->tone[index] = value;
+    uniformData->dirtyFlags.setFlag(UniformData::DirtyFlag::Tone, true);
+    q->update();
+    Q_EMIT q->toneAdjustmentChanged();
 }
 
 void AnnotationViewport::hoverEnterEvent(QHoverEvent *event)
@@ -861,6 +930,15 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
         d->annotationsView = {};
     }
     baseImageNode->setRect(logicalImageView.translated(canvasToItem));
+    const QVector4D imageRect(logicalImageView.x() / canvasRect.width(),
+                              logicalImageView.y() / canvasRect.height(),
+                              logicalImageView.width() / canvasRect.width(),
+                              logicalImageView.height() / canvasRect.height());
+    if (imageRect != d->uniformData->imageRect) {
+        d->uniformData->imageRect = imageRect;
+        d->uniformData->dirtyFlags.setFlag(UniformData::DirtyFlag::ImageRect, true);
+        baseImageNode->markDirty(BaseImageNode::DirtyMaterial);
+    }
 
     auto annotationsNode = node->annotationsNode();
     const auto visibleCanvasRect = clipRect().intersected(logicalImageView.translated(canvasToItem)).translated(-canvasToItem);
