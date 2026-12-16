@@ -370,8 +370,8 @@ void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, flo
 
 void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal gamma)
 {
-    // fix or optimize if necessary without unnecessarily copying
-    const QMatrix4x4 &matrix = [&]() -> const QMatrix4x4 & {
+    // fix or optimize if necessary
+    const QMatrix4x4 matrix = [&]() -> QMatrix4x4 {
         // prevent division by 0
         if (auto row = matrixArg.row(3); (row[0] + row[1] + row[2] + row[3]) == 0) {
             auto m = matrixArg;
@@ -389,12 +389,12 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
             }
             m.setRow(3, row);
             qWarning() << "AnnotationDocument::applyColorAdjustment: 4th row sum is 0; clamped 4th row to" << row;
-            return std::cref(m).get();
+            return m;
         }
         if (matrixArg.flags().testFlag(QMatrix4x4::General) && matrixArg.isAffine()) {
             auto m = matrixArg;
             m.optimize();
-            return std::cref(m).get();
+            return m;
         }
         return matrixArg;
     }();
