@@ -10,6 +10,7 @@
 
 #include <QCursor>
 #include <QLineF>
+#include <QMutex>
 #include <QTimer>
 #include <QPainter>
 #include <QQuickWindow>
@@ -761,6 +762,37 @@ void AnnotationViewport::keyReleaseEvent(QKeyEvent *event)
     d->acceptKeyReleaseEvents = false;
 }
 
+// Small views of the same part of an image, like previews of different color
+// adjustments, share the scaled image instead of each copying and scaling it.
+static QImage scaledBaseImage(const QImage &source, const QRect &sourceRect, const QSize &size)
+{
+    static constexpr int MaxSharedPixels = 512 * 512;
+    struct Scaled {
+        qint64 sourceKey = 0;
+        QRect sourceRect;
+        QImage image;
+    };
+    static QMutex mutex;
+    static Scaled shared;
+    const bool share = qint64(size.width()) * size.height() <= MaxSharedPixels;
+    if (share) {
+        QMutexLocker locker(&mutex);
+        if (shared.sourceKey == source.cacheKey() && shared.sourceRect == sourceRect && shared.image.size() == size) {
+            return shared.image;
+        }
+    }
+    auto image = sourceRect == source.rect() ? source : source.copy(sourceRect);
+    if (image.isNull() || image.size() == size) {
+        return image;
+    }
+    image = image.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (share) {
+        QMutexLocker locker(&mutex);
+        shared = {source.cacheKey(), sourceRect, image};
+    }
+    return image;
+}
+
 QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
     if (!d->document || width() <= 0 || height() <= 0) {
@@ -800,12 +832,9 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
         d->updateBaseImageTexture = false;
         const auto source = d->document->canvasBaseImage();
         const auto sourceRect = Utils::rectScaled(logicalImageView, imageDpr).toAlignedRect().intersected(source.rect());
-        auto image = sourceRect == source.rect() ? source : source.copy(sourceRect);
         const qreal textureScale = std::min(screenScale, imageDpr);
         const QSize textureSize = (logicalImageView.size() * textureScale).toSize().expandedTo({1, 1});
-        if (!image.isNull() && image.size() != textureSize) {
-            image = image.scaled(textureSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        }
+        auto image = scaledBaseImage(source, sourceRect, textureSize);
         if (image.isNull()) {
             image = QImage(1, 1, QImage::Format_ARGB32_Premultiplied);
             image.fill(Qt::transparent);
