@@ -324,6 +324,8 @@ struct Delete {
 };
 struct Crop {
     COMMON_TRAIT_DEFS(Crop)
+    // Restored on undo. The geometry of an earlier crop can't be used, because it may be from before a transform.
+    QRectF previousCanvasRect;
 };
 struct Transform {
     COMMON_TRAIT_DEFS(Transform)

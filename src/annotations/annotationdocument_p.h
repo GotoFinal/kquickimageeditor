@@ -126,6 +126,10 @@ public:
     // want to support expanding the canvas to be larger than the base image in the future. This
     // would require using the a translation to move the base image around in the canvas area.
     void setTransform(const QMatrix4x4 &newTransform);
+    // Whether the transform only turns by quarter turns, flips and scales.
+    bool isTransformAxisAligned() const;
+    // Make item the child of the last item with a transform.
+    void relateToLastTransform(const HistoryItem::shared_ptr &item) const;
 
     void setColorAdjustment(const QMatrix4x4 &matrix, float gamma);
 
@@ -154,6 +158,9 @@ public:
 
     // Paint the pending repaint region into annotationsImage.
     void syncAnnotationsImage();
+
+    // Do pending repaints now instead of when the event loop gets to them.
+    void syncImages();
 
     // Get an image that only uses a part of the history.
     QImage rangeImage(History::SubRange range) const;

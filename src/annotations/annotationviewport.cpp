@@ -236,6 +236,8 @@ public:
     QImage baseImageView;
     // In canvas logical coordinates.
     QPointF baseImageViewOrigin;
+    // The canvas base image that the base image texture was made from.
+    qint64 baseImageTextureCacheKey = 0;
     // Waits for zooming to settle before remaking the base image texture at the new scale.
     QTimer *const baseImageRescaleTimer;
     UniformData::Ptr uniformData = std::make_shared<UniformData>();
@@ -283,6 +285,8 @@ public:
         return std::min(sceneScale() * q->window()->effectiveDevicePixelRatio(), document->imageDpr());
     }
     void checkViewChanged();
+    // Remake the base image texture if the canvas base image changed.
+    void checkBaseImageChanged();
 
     QPointF inputOffset() const;
     bool shouldIgnoreInput() const;
@@ -418,12 +422,15 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         update();
         return;
     }
+    connect(doc, &AnnotationDocument::repaintNeeded, this, [this](AnnotationDocument::RepaintTypes types) {
+        if (types.testFlag(AnnotationDocument::RepaintType::BaseImage)) {
+            // The canvas may have changed already, so the next frame needs the new base image.
+            polish();
+        }
+    });
     connect(doc, &AnnotationDocument::repainted, this, [this](AnnotationDocument::RepaintTypes types) {
         if (types.testFlag(AnnotationDocument::RepaintType::BaseImage)) {
-            d->updateBaseImageTexture = true;
-            // Highlight, blur and pixelate annotations are painted from the base image.
-            d->annotationsView = {};
-            update();
+            d->checkBaseImageChanged();
         }
     });
     connect(doc, &AnnotationDocument::annotationsRegionChanged, this, [this](const QRegion &documentRegion) {
@@ -831,6 +838,7 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
     if (!baseImageNode->texture() || d->updateBaseImageTexture) {
         d->updateBaseImageTexture = false;
         const auto source = d->document->canvasBaseImage();
+        d->baseImageTextureCacheKey = source.cacheKey();
         const auto sourceRect = Utils::rectScaled(logicalImageView, imageDpr).toAlignedRect().intersected(source.rect());
         const qreal textureScale = std::min(screenScale, imageDpr);
         const QSize textureSize = (logicalImageView.size() * textureScale).toSize().expandedTo({1, 1});
@@ -918,6 +926,24 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
     }
 
     return node;
+}
+
+void AnnotationViewportPrivate::checkBaseImageChanged()
+{
+    if (document && document->canvasBaseImage().cacheKey() != baseImageTextureCacheKey) {
+        updateBaseImageTexture = true;
+        // Highlight, blur and pixelate annotations are painted from the base image.
+        annotationsView = {};
+        q->update();
+    }
+}
+
+void AnnotationViewport::updatePolish()
+{
+    if (d->document) {
+        d->document->d->syncImages();
+        d->checkBaseImageChanged();
+    }
 }
 
 void AnnotationViewportPrivate::checkViewChanged()

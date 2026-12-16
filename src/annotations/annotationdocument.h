@@ -83,6 +83,13 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
      * \qmlproperty matrix4x4 AnnotationDocument::inputTransform
      */
     Q_PROPERTY(QMatrix4x4 inputTransform READ inputTransform NOTIFY transformChanged)
+    /*!
+     * \qmlproperty real AnnotationDocument::straightenAngle
+     *
+     * The clockwise rotation of the image in degrees, apart from quarter turns, from -45 to 45.
+     * straighten() keeps it within -44.99 and 44.99.
+     */
+    Q_PROPERTY(qreal straightenAngle READ straightenAngle NOTIFY transformChanged)
 
     /*!
      * \qmlproperty bool AnnotationDocument::modified
@@ -189,6 +196,17 @@ public:
      * history and we don't want this to be rapidly called through bindings.
      */
     Q_INVOKABLE void applyTransform(const QMatrix4x4 &matrix);
+
+    qreal straightenAngle() const;
+
+    /*!
+     * \qmlmethod void AnnotationDocument::straighten(real degrees)
+     * Rotate the image so that straightenAngle is \a{degrees}, and crop it to the largest
+     * rectangle that has the canvas's aspect ratio and is centered where the canvas was.
+     * If the last change was a straighten, it is replaced, so that adjusting the angle
+     * gives a single undo step and doesn't shrink the canvas further each time.
+     */
+    Q_INVOKABLE void straighten(qreal degrees);
 
     /*!
      * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 matrix, real gamma)

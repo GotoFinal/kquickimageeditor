@@ -18,7 +18,11 @@
 #include <QThread>
 #include <QTimer>
 #include <QtConcurrentRun>
+#include <QtMath>
+#include <algorithm>
+#include <cmath>
 #include <memory>
+#include <ranges>
 #include <source_location>
 
 using namespace Qt::StringLiterals;
@@ -31,17 +35,28 @@ struct UpdateImages {
     Types types;
     inline void updateBaseImage() const
     {
-        const auto baseCanvasRect = UtilsNS::deviceIndependentRect(d->baseImage);
-        const auto baseIntersection = d->invertedTransform.mapRect(d->canvasRect).intersected(baseCanvasRect);
-        // check to avoid unnecessary deep copies
-        if (baseIntersection != baseCanvasRect) {
-            const auto cacheRect = Utils::rectScaled(baseIntersection, d->imageDpr).toRect();
-            d->baseImageCache = d->baseImage.copy(cacheRect);
+        if (d->isTransformAxisAligned()) {
+            const auto baseCanvasRect = UtilsNS::deviceIndependentRect(d->baseImage);
+            const auto baseIntersection = d->invertedTransform.mapRect(d->canvasRect).intersected(baseCanvasRect);
+            // check to avoid unnecessary deep copies
+            if (baseIntersection != baseCanvasRect) {
+                const auto cacheRect = Utils::rectScaled(baseIntersection, d->imageDpr).toRect();
+                d->baseImageCache = d->baseImage.copy(cacheRect);
+            } else {
+                d->baseImageCache = d->baseImage;
+            }
+            if (!d->transform.isIdentity()) {
+                d->baseImageCache = d->baseImageCache.transformed(d->transform.toTransform(), Qt::SmoothTransformation);
+            }
         } else {
-            d->baseImageCache = d->baseImage;
-        }
-        if (!d->transform.isIdentity()) {
-            d->baseImageCache = d->baseImageCache.transformed(d->transform.toTransform(), Qt::SmoothTransformation);
+            // The canvas is only a part of the rotated image's bounding rectangle.
+            d->baseImageCache = QImage(d->imageSize, d->baseImage.format());
+            d->baseImageCache.setDevicePixelRatio(d->imageDpr);
+            d->baseImageCache.fill(Qt::transparent);
+            QPainter painter(&d->baseImageCache);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.setTransform(d->renderTransform.toTransform());
+            painter.drawImage(QPointF{0, 0}, d->baseImage);
         }
         // No-op if same colorspace. Ensures the correct colorspace is always used.
         d->baseImageCache.setColorSpace(d->colorSpace.isValidTarget() ? d->colorSpace : UtilsNS::imageColorSpace(d->baseImage));
@@ -125,6 +140,11 @@ inline void syncImages(AnnotationDocumentPrivate *d)
     } else {
         d->repaintTypes.wait(types);
     }
+}
+
+void AnnotationDocumentPrivate::syncImages()
+{
+    ::syncImages(this);
 }
 
 AnnotationDocument::AnnotationDocument(QObject *parent)
@@ -297,18 +317,7 @@ void AnnotationDocument::cropCanvas(const QRectF &cropRect)
     QPainterPath path;
     path.addRect(newCanvasRect);
     std::get<Traits::Geometry::Opt>(newItem->traits()).emplace(path);
-    std::get<Traits::Meta::Crop::Opt>(newItem->traits()).emplace();
-    const auto &undoList = d->history.undoList();
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto item = *it;
-        if (!item) {
-            continue;
-        }
-        if (std::get<Traits::Meta::Crop::Opt>(item->traits()).has_value()) {
-            HistoryItem::setItemRelations(item, newItem);
-            break;
-        }
-    }
+    std::get<Traits::Meta::Crop::Opt>(newItem->traits()).emplace(d->canvasRect);
     d->setCanvas(newCanvasRect, d->imageDpr);
     d->addItem(newItem);
 }
@@ -333,10 +342,16 @@ void AnnotationDocumentPrivate::setTransform(const QMatrix4x4 &newTransform)
     if (transform == newTransform) {
         return;
     }
-    // NOTE: the order of arguments for operator* is important.
-    // With a different order, the wrong scale/shear would be applied to translations.
-    auto diffTransform = invertedTransform * newTransform;
-    setCanvas(diffTransform.mapRect(canvasRect), imageDpr, newTransform);
+    // Maps from the current canvas coordinates through image coordinates to the new canvas coordinates.
+    auto diffTransform = newTransform * invertedTransform;
+    const auto rect = diffTransform.mapRect(canvasRect);
+    // The matrices are made of floats, which would move edges that were on device pixels slightly off them.
+    const auto snap = [dpr = imageDpr](qreal value) {
+        const qreal pixels = value * dpr;
+        const qreal rounded = std::round(pixels);
+        return (std::abs(pixels - rounded) < 0.01 ? rounded : pixels) / dpr;
+    };
+    setCanvas(QRectF(QPointF(snap(rect.left()), snap(rect.top())), QPointF(snap(rect.right()), snap(rect.bottom()))), imageDpr, newTransform);
 }
 
 void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
@@ -348,19 +363,103 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
     auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * matrix);
-    const auto &undoList = d->history.undoList();
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto &item = *it;
-        if (!item) {
-            continue;
-        }
-        if (std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
-            HistoryItem::setItemRelations(item, newItem);
-            break;
-        }
-    }
+    d->relateToLastTransform(newItem);
     d->addItem(newItem);
     d->setTransform(transform);
+}
+
+void AnnotationDocumentPrivate::relateToLastTransform(const HistoryItem::shared_ptr &item) const
+{
+    const auto undoList = history.undoList();
+    const auto lastTransform = std::ranges::find_last_if(undoList, [](const HistoryItem::const_shared_ptr &undoItem) {
+        return undoItem && std::get<Traits::Meta::Transform::Opt>(undoItem->traits()).has_value();
+    });
+    if (!lastTransform.empty()) {
+        HistoryItem::setItemRelations(lastTransform.front(), item);
+    }
+}
+
+bool AnnotationDocumentPrivate::isTransformAxisAligned() const
+{
+    const auto t = transform.toTransform();
+    return (qFuzzyIsNull(t.m12()) && qFuzzyIsNull(t.m21())) || (qFuzzyIsNull(t.m11()) && qFuzzyIsNull(t.m22()));
+}
+
+namespace
+{
+bool isRectanglePath(const QPainterPath &path)
+{
+    const auto rect = path.boundingRect();
+    return std::ranges::all_of(std::views::iota(0, path.elementCount()), [&](int i) {
+        const auto element = path.elementAt(i);
+        return (element.x == rect.left() || element.x == rect.right()) && (element.y == rect.top() || element.y == rect.bottom());
+    });
+}
+
+bool isStraighten(const HistoryItem::const_shared_ptr &item)
+{
+    return item && std::get<Traits::Meta::Transform::Opt>(item->traits()) && std::get<Traits::Meta::Crop::Opt>(item->traits());
+}
+}
+
+qreal AnnotationDocument::straightenAngle() const
+{
+    const auto t = d->transform.toTransform();
+    const qreal degrees = qRadiansToDegrees(std::atan2(t.m12(), t.m11()));
+    const qreal angle = degrees - 90 * std::round(degrees / 90);
+    // The matrix is made of floats, so quarter turns leave rounding errors.
+    return std::abs(angle) < 1e-4 ? 0 : angle;
+}
+
+void AnnotationDocument::straighten(qreal degrees)
+{
+    // ±45° are the same apart from a quarter turn, so straightenAngle couldn't tell them apart.
+    degrees = std::clamp(degrees, -44.99, 44.99);
+    if (d->liveItem) {
+        finishItem();
+    }
+    if (std::abs(degrees - straightenAngle()) < 1e-4) {
+        return;
+    }
+    if (isStraighten(d->history.currentItem())) {
+        undo();
+    }
+    const qreal delta = degrees - straightenAngle();
+    if (std::abs(delta) < 1e-4) {
+        return;
+    }
+
+    QMatrix4x4 rotation;
+    rotation.rotate(delta, 0, 0, 1);
+    const auto newTransform = rotation * d->transform;
+
+    // The largest rectangle with the canvas's aspect ratio inside the rotated canvas.
+    const QRectF oldCanvasRect = d->canvasRect;
+    const qreal radians = qDegreesToRadians(std::abs(delta));
+    const qreal cos = std::cos(radians);
+    const qreal sin = std::sin(radians);
+    const qreal w = oldCanvasRect.width();
+    const qreal h = oldCanvasRect.height();
+    const qreal scale = std::min(w / (w * cos + h * sin), h / (w * sin + h * cos));
+    QRectF newCanvasRect({}, oldCanvasRect.size() * scale);
+    newCanvasRect.moveCenter(rotation.map(oldCanvasRect.center()));
+    // Shrink to whole pixels with a pixel of margin, because pixels on the rotated image's edges are only partly covered.
+    const qreal dpr = d->imageDpr;
+    newCanvasRect = QRectF(QPointF(std::ceil(newCanvasRect.left() * dpr) + 1, std::ceil(newCanvasRect.top() * dpr) + 1) / dpr,
+                           QPointF(std::floor(newCanvasRect.right() * dpr) - 1, std::floor(newCanvasRect.bottom() * dpr) - 1) / dpr);
+    if (newCanvasRect.isEmpty()) {
+        return;
+    }
+
+    auto newItem = std::make_shared<HistoryItem>();
+    std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(newTransform);
+    QPainterPath path;
+    path.addRect(newCanvasRect);
+    std::get<Traits::Geometry::Opt>(newItem->traits()).emplace(path);
+    std::get<Traits::Meta::Crop::Opt>(newItem->traits()).emplace(oldCanvasRect);
+    d->relateToLastTransform(newItem);
+    d->addItem(newItem);
+    d->setCanvas(newCanvasRect, dpr, newTransform);
 }
 
 void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, float gamma)
@@ -570,6 +669,12 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter,
         if (auto &fillOpt = std::get<Traits::Fill::Opt>(renderedItem->traits())) {
             using namespace Traits;
             auto &fill = fillOpt.value();
+            // Effects are made for the bounding rectangle, which is larger than the path if it was drawn on a straightened image.
+            const bool clipEffect = fill.index() != Fill::Brush && !isRectanglePath(geometry->path);
+            if (clipEffect) {
+                painter->save();
+                painter->setClipPath(geometry->path, Qt::IntersectClip);
+            }
             switch (fill.index()) {
             case Fill::Brush:
                 painter->setBrush(std::get<Fill::Brush>(fill));
@@ -599,6 +704,9 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter,
             } break;
             default:
                 break;
+            }
+            if (clipEffect) {
+                painter->restore();
             }
         }
 
@@ -738,13 +846,8 @@ void AnnotationDocument::undo()
             d->setTransform({});
         }
     }
-    if (std::get<Traits::Meta::Crop::Opt>(currentItem->traits()).has_value()) {
-        auto parent = currentItem->parent().lock();
-        if (parent) {
-            d->setCanvas(Traits::geometryPathBounds(parent->traits()), d->imageDpr);
-        } else {
-            d->setCanvas(UtilsNS::deviceIndependentRect(d->baseImage), d->imageDpr);
-        }
+    if (const auto &crop = std::get<Traits::Meta::Crop::Opt>(currentItem->traits())) {
+        d->setCanvas(crop->previousCanvasRect, d->imageDpr);
     }
     if (std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
         // Redone from the start because matrices like a full desaturation have no inverse.
@@ -985,9 +1088,12 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         // We always make the real start point the last point so we can easily keep it without
         // needing to keep a separate point or rectangle. Qt automatically moves the first MoveTo
         // element if one exists, so we can't just keep it at the start.
+        // Rectangles are axis aligned on the canvas, which isn't the image's axes after straightening.
+        const bool inCanvasSpace = !d->isTransformAxisAligned();
+        const auto toCanvas = d->transform.toTransform();
         auto start = path.currentPosition();
         // Can have a negative size with bottom right being visually top left.
-        QRectF rect(start, point);
+        QRectF rect = inCanvasSpace ? QRectF(toCanvas.map(start), toCanvas.map(point)) : QRectF(start, point);
         if (options & ContinueOption::Snap) {
             auto wSign = std::copysign(1.0, rect.width());
             auto hSign = std::copysign(1.0, rect.height());
@@ -998,9 +1104,9 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         if (options & ContinueOption::CenterResize) {
             if (count > 1) {
                 auto oldBounds = path.boundingRect();
-                rect.moveCenter(oldBounds.center());
+                rect.moveCenter(inCanvasSpace ? toCanvas.map(oldBounds.center()) : oldBounds.center());
             } else {
-                rect.moveCenter(start);
+                rect.moveCenter(inCanvasSpace ? toCanvas.map(start) : start);
             }
         }
         path.clear();
@@ -1011,6 +1117,9 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         }
         // the top left is now the real start point
         path.moveTo(rect.topLeft());
+        if (inCanvasSpace) {
+            path = toCanvas.inverted().map(path);
+        }
     } break;
     case AnnotationTool::TextTool: {
         const auto count = path.elementCount();
@@ -1137,6 +1246,10 @@ bool AnnotationDocumentPrivate::canBeLive(const Traits::OptTuple &traits) const
     const auto &fill = std::get<Traits::Fill::Opt>(traits);
     const auto &stroke = std::get<Traits::Stroke::Opt>(traits);
     if (!std::get<Traits::Geometry::Opt>(traits) || std::get<Traits::Text::Opt>(traits)) {
+        return false;
+    }
+    // Viewports fill the bounding rectangle in image coordinates.
+    if (isAnyOfToolType(tool->type(), RectangleTool, EllipseTool) && !isTransformAxisAligned()) {
         return false;
     }
     if (fill) {
