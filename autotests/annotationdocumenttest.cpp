@@ -16,6 +16,7 @@ private Q_SLOTS:
     void testGrayImage();
     void testSingularColorMatrixUndo();
     void testColorAdjustmentOrder();
+    void testToolOptionsFollowTypeChange();
 };
 
 namespace
@@ -71,6 +72,19 @@ void AnnotationDocumentTest::testColorAdjustmentOrder()
 
     const QColor color = document.renderToImage().pixelColor(10, 10);
     QCOMPARE(color.red(), color.blue());
+}
+
+void AnnotationDocumentTest::testToolOptionsFollowTypeChange()
+{
+    AnnotationTool tool(nullptr);
+    tool.setType(AnnotationTool::NoTool);
+    const QRectF cropRect(10, 20, 30, 40);
+    connect(&tool, &AnnotationTool::typeChanged, &tool, [&tool, cropRect] {
+        tool.setGeometry(cropRect);
+    });
+    tool.setType(AnnotationTool::CropTool);
+    QVERIFY(tool.options().testFlag(AnnotationTool::GeometryOption));
+    QCOMPARE(tool.geometry(), cropRect);
 }
 
 QTEST_MAIN(AnnotationDocumentTest)

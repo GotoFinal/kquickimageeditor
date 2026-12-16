@@ -111,11 +111,10 @@ void AnnotationTool::setType(AnnotationTool::Tool type)
     auto oldType = d->type;
     d->type = type;
     AnnotationConfig::setAnnotationToolType(type);
+    const auto oldOptions = d->options;
+    d->options = AnnotationToolPrivate::optionsForType(type);
     Q_EMIT typeChanged();
-
-    auto newOptions = AnnotationToolPrivate::optionsForType(type);
-    if (d->options != newOptions) {
-        d->options = newOptions;
+    if (d->options != oldOptions) {
         Q_EMIT optionsChanged();
     }
 
