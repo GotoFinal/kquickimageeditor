@@ -61,6 +61,8 @@ target_sources(KQuickImageEditor PRIVATE
     annotations/traits.h
     annotations/utils.cpp
     annotations/utils.h
+    annotations/wetinknode.cpp
+    annotations/wetinknode.h
     annotations/coloradjustment.cpp
     annotations/coloradjustment.h
 
@@ -113,6 +115,7 @@ target_link_libraries(KQuickImageEditor
     Qt6::Qml
     PRIVATE
     Qt6::Concurrent
+    Qt6::GuiPrivate
     KF6::ConfigCore
     KF6::ConfigGui
     hwy::hwy
@@ -128,9 +131,17 @@ qt6_add_shaders(KQuickImageEditor "shaders"
     FILES
         annotations/private/coloradjustment.vert
         annotations/private/coloradjustment.frag
+        annotations/private/wetinkcoverage.vert
+        annotations/private/wetinkcoverage.frag
+        annotations/private/wetinkcomposite.vert
+        annotations/private/wetinkcomposite.frag
     OUTPUTS
         coloradjustment.vert.qsb
         coloradjustment.frag.qsb
+        wetinkcoverage.vert.qsb
+        wetinkcoverage.frag.qsb
+        wetinkcomposite.vert.qsb
+        wetinkcomposite.frag.qsb
 )
 
 target_include_directories(KQuickImageEditor PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/annotations>")

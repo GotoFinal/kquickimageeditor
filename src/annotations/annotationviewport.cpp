@@ -4,10 +4,13 @@
  */
 
 #include "annotationviewport.h"
+#include "wetinknode.h"
 #include "annotationdocument_p.h"
 #include "utils.h"
 
 #include <QCursor>
+#include <QLineF>
+#include <QTimer>
 #include <QPainter>
 #include <QQuickWindow>
 #include <QSGGeometry>
@@ -225,12 +228,49 @@ public:
     bool acceptKeyReleaseEvents = false;
     QPainterPath hoveredMousePath;
     bool updateBaseImageTexture = true;
-    bool updateAnnotationsTexture = true;
+    // Device pixels per canvas logical unit that the base image texture was made for.
+    qreal baseImageTextureScale = 0;
+    // The base image texture's contents, with a device pixel ratio of baseImageTextureScale.
+    // Highlighters are painted over it, so they match the base image node around them.
+    QImage baseImageView;
+    // In canvas logical coordinates.
+    QPointF baseImageViewOrigin;
+    // Waits for zooming to settle before remaking the base image texture at the new scale.
+    QTimer *const baseImageRescaleTimer;
     UniformData::Ptr uniformData = std::make_shared<UniformData>();
+
+    // Annotations rendered at screen resolution for the visible part of the canvas.
+    QImage annotationsView;
+    // In device pixels: canvas logical coordinates multiplied by annotationsViewScale.
+    QRect annotationsViewRect;
+    qreal annotationsViewScale = 0;
+    QMatrix4x4 annotationsViewRenderTransform;
+    // Untransformed document coordinates.
+    QRegion annotationsDirtyRegion;
+
+    qreal lastSceneScale = 0;
+    QRectF lastClipRect;
+    QMetaObject::Connection afterAnimatingConnection;
 
     AnnotationViewportPrivate(AnnotationViewport *q)
         : q(q)
-    {}
+        , baseImageRescaleTimer(new QTimer(q))
+    {
+        baseImageRescaleTimer->setSingleShot(true);
+        baseImageRescaleTimer->setInterval(BaseImageRescaleDelay);
+        QObject::connect(baseImageRescaleTimer, &QTimer::timeout, q, [this] {
+            updateBaseImageTexture = true;
+            this->q->update();
+        });
+    }
+
+    static constexpr std::chrono::milliseconds BaseImageRescaleDelay{200};
+
+    qreal sceneScale() const
+    {
+        return QLineF(q->mapToScene({0, 0}), q->mapToScene({1, 0})).length();
+    }
+    void checkViewChanged();
 
     QPointF inputOffset() const;
     bool shouldIgnoreInput() const;
@@ -252,6 +292,8 @@ class AnnotationViewportNode : public QSGNode
 {
     BaseImageNode *m_baseImageNode;
     QSGImageNode *m_annotationsNode;
+    // Only in the tree while an item is drawn by it.
+    std::unique_ptr<WetInkNode> m_wetInkNode;
 
 public:
     AnnotationViewportNode(BaseImageNode *baseImageNode, QSGImageNode *annotationsNode)
@@ -269,6 +311,43 @@ public:
     QSGImageNode *annotationsNode() const
     {
         return m_annotationsNode;
+    }
+    ~AnnotationViewportNode() override
+    {
+        hideWetInk();
+    }
+    void showAnnotations()
+    {
+        if (m_annotationsNode->parent() == this) {
+            return;
+        }
+        if (m_wetInkNode && m_wetInkNode->parent() == this) {
+            insertChildNodeBefore(m_annotationsNode, m_wetInkNode.get());
+        } else {
+            appendChildNode(m_annotationsNode);
+        }
+    }
+    WetInkNode *showWetInk(QQuickWindow *window)
+    {
+        if (!m_wetInkNode) {
+            m_wetInkNode = std::make_unique<WetInkNode>(window);
+            m_wetInkNode->setFlag(OwnedByParent, false);
+        }
+        if (m_wetInkNode->parent() != this) {
+            appendChildNode(m_wetInkNode.get());
+        }
+        return m_wetInkNode.get();
+    }
+    bool isWetInkShown() const
+    {
+        return m_wetInkNode && m_wetInkNode->parent() == this;
+    }
+    void hideWetInk()
+    {
+        if (isWetInkShown()) {
+            removeChildNode(m_wetInkNode.get());
+            m_wetInkNode->clear();
+        }
     }
 };
 
@@ -301,7 +380,7 @@ void AnnotationViewport::setViewportRect(const QRectF &rect)
     d->viewportRect = rect;
     Q_EMIT viewportRectChanged();
     d->updateBaseImageTexture = true;
-    d->updateAnnotationsTexture = true;
+    d->annotationsView = {};
     update();
 }
 
@@ -321,15 +400,25 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     }
 
     d->document = doc;
-    auto updateTextures = [this](AnnotationDocument::RepaintTypes types) {
-        using RepaintType = AnnotationDocument::RepaintType;
-        d->updateBaseImageTexture |= types.testFlag(RepaintType::BaseImage);
-        d->updateAnnotationsTexture |= types.testFlag(RepaintType::Annotations);
-        if (d->updateBaseImageTexture || d->updateAnnotationsTexture) {
+    d->annotationsView = {};
+    if (!doc) {
+        Q_EMIT documentChanged();
+        update();
+        return;
+    }
+    connect(doc, &AnnotationDocument::repainted, this, [this](AnnotationDocument::RepaintTypes types) {
+        if (types.testFlag(AnnotationDocument::RepaintType::BaseImage)) {
+            d->updateBaseImageTexture = true;
+            // Highlight, blur and pixelate annotations are painted from the base image.
+            d->annotationsView = {};
             update();
         }
-    };
-    connect(doc, &AnnotationDocument::repainted, this, updateTextures);
+    });
+    connect(doc, &AnnotationDocument::annotationsRegionChanged, this, [this](const QRegion &documentRegion) {
+        d->annotationsDirtyRegion += documentRegion;
+        update();
+    });
+    connect(doc, &AnnotationDocument::liveItemChanged, this, qOverload<>(&QQuickItem::update));
     connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
         d->setCursorForToolType();
     });
@@ -679,34 +768,37 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
         // Setting the mipmap filter type also enables mipmaps.
         // Super useful for scaling down smoothly.
         baseImageMaterial->setMipmapFiltering(QSGTexture::Linear);
-        node->annotationsNode()->setMipmapFiltering(QSGTexture::Linear);
     }
 
     const auto imageDpr = d->document->imageDpr();
     const auto windowDpr = window->effectiveDevicePixelRatio();
-    const auto imageScale = windowDpr / imageDpr;
     const auto canvasRect = d->document->canvasRect();
     const auto canvasView = canvasRect.intersected(d->viewportRect.translated(canvasRect.topLeft()));
     const auto logicalImageView = canvasView.translated(-canvasRect.topLeft());
-    auto windowImageSize = (logicalImageView.size() * windowDpr).toSize();
-    const auto imageView = QRectF(logicalImageView.topLeft() * imageDpr, windowImageSize.toSizeF() / imageScale).toRect();
-    windowImageSize = {imageView.size() * imageScale};
-
-    auto getImage = [&](const QImage &source) -> QImage {
-        const auto sourceBounds = source.rect();
-        auto image = imageView == sourceBounds ? source : source.copy(imageView);
-        if (image.isNull() || qFuzzyCompare(imageScale, 1)) {
-            return image;
-        }
-        return image.scaled(windowImageSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    };
+    const QPointF viewOrigin(std::round((width() - logicalImageView.width()) / 2 * windowDpr) / windowDpr, //
+                             std::round((height() - logicalImageView.height()) / 2 * windowDpr) / windowDpr);
+    const QPointF canvasToItem = viewOrigin - logicalImageView.topLeft();
+    // Device pixels per canvas logical unit, including any scaling applied to this item or its parents.
+    const qreal screenScale = d->sceneScale() * windowDpr;
 
     auto baseImageNode = node->baseImageNode();
     if (d->uniformData->dirtyFlags != UniformData::DirtyFlag::None) {
         baseImageNode->markDirty(BaseImageNode::DirtyMaterial);
     }
     if (!baseImageNode->texture() || d->updateBaseImageTexture) {
-        auto image = getImage(d->document->canvasBaseImage());
+        d->updateBaseImageTexture = false;
+        const auto source = d->document->canvasBaseImage();
+        const auto sourceRect = Utils::rectScaled(logicalImageView, imageDpr).toAlignedRect().intersected(source.rect());
+        auto image = sourceRect == source.rect() ? source : source.copy(sourceRect);
+        const qreal textureScale = std::min(screenScale, imageDpr);
+        const QSize textureSize = (logicalImageView.size() * textureScale).toSize().expandedTo({1, 1});
+        if (!image.isNull() && image.size() != textureSize) {
+            image = image.scaled(textureSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+        if (image.isNull()) {
+            image = QImage(1, 1, QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+        }
         QQuickWindow::CreateTextureOptions createTextureOptions = QQuickWindow::TextureHasMipmaps;
         if (image.hasAlphaChannel()) {
             createTextureOptions |= QQuickWindow::TextureHasAlphaChannel;
@@ -714,48 +806,111 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
             createTextureOptions |= QQuickWindow::TextureIsOpaque;
         }
         baseImageNode->setTexture(window->createTextureFromImage(image, createTextureOptions));
-        d->updateBaseImageTexture = false;
+        d->baseImageTextureScale = textureScale;
+        image.setDevicePixelRatio(textureScale);
+        d->baseImageView = image;
+        d->baseImageViewOrigin = logicalImageView.topLeft();
+        d->annotationsView = {};
     }
+    baseImageNode->setRect(logicalImageView.translated(canvasToItem));
 
     auto annotationsNode = node->annotationsNode();
-    if (!annotationsNode->texture() || d->updateAnnotationsTexture) {
-        const auto image = d->document->annotationsImage();
-        if (!image.isNull()) {
-            annotationsNode->setTexture(window->createTextureFromImage(getImage(image)));
-            if (annotationsNode->parent() != node) {
-                node->appendChildNode(annotationsNode);
-            }
-        }
-        d->updateAnnotationsTexture = false;
+    const auto visibleCanvasRect = clipRect().intersected(logicalImageView.translated(canvasToItem)).translated(-canvasToItem);
+    const auto viewRect = QRectF(visibleCanvasRect.topLeft() * screenScale, visibleCanvasRect.size() * screenScale).toAlignedRect();
+    const auto documentPrivate = d->document->d.get();
+    documentPrivate->liveItemsSupported = QSGRendererInterface::isApiRhiBased(window->rendererInterface()->graphicsApi());
+    if (documentPrivate->history.undoList().empty() || viewRect.isEmpty()) {
+        d->annotationsView = {};
+        d->annotationsDirtyRegion = {};
+        annotationsNode->setRect({});
+        node->hideWetInk();
+        return node;
     }
 
-    auto setupImageNode = [&](auto *node) {
-        QSizeF size;
-        if (node->texture()) {
-            size = node->texture()->textureSize().toSizeF() / windowDpr;
-        }
+    const auto renderTransform = d->document->renderTransform();
+    const bool repaintAll = d->annotationsView.isNull() || viewRect != d->annotationsViewRect //
+        || screenScale != d->annotationsViewScale || renderTransform != d->annotationsViewRenderTransform;
+    const auto canvasToView = QTransform::fromScale(screenScale, screenScale) * QTransform::fromTranslate(-viewRect.x(), -viewRect.y());
+    const auto documentToView = renderTransform.toTransform() * canvasToView;
+    QRect dirtyViewRect;
+    const bool annotationsChanged = repaintAll || !d->annotationsDirtyRegion.isEmpty();
+    if (repaintAll) {
+        d->annotationsView = QImage(viewRect.size(), QImage::Format_ARGB32_Premultiplied);
+        d->annotationsView.fill(Qt::transparent);
+        d->annotationsViewRect = viewRect;
+        d->annotationsViewScale = screenScale;
+        d->annotationsViewRenderTransform = renderTransform;
+        dirtyViewRect = d->annotationsView.rect();
+    } else if (!d->annotationsDirtyRegion.isEmpty()) {
+        dirtyViewRect = documentToView.mapRect(QRectF(d->annotationsDirtyRegion.boundingRect()))
+                            .toAlignedRect()
+                            .adjusted(-1, -1, 1, 1)
+                            .intersected(d->annotationsView.rect());
+    }
+    d->annotationsDirtyRegion = {};
 
-        if (!size.isEmpty()) {
-            QPointF pos(std::round((width() - size.width()) / 2 * windowDpr) / windowDpr, //
-                        std::round((height() - size.height()) / 2 * windowDpr) / windowDpr);
-            node->setRect({pos, size});
-        } else {
-            node->setRect({});
+    if (!dirtyViewRect.isEmpty()) {
+        QPainter painter(&d->annotationsView);
+        painter.setClipRect(dirtyViewRect);
+        if (!repaintAll) {
+            painter.setCompositionMode(QPainter::CompositionMode_Clear);
+            painter.eraseRect(dirtyViewRect);
+            painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
         }
-    };
+        painter.setTransform(documentToView);
+        const QRegion documentRegion = documentToView.inverted().mapRect(QRectF(dirtyViewRect)).toAlignedRect();
+        documentPrivate->paintAnnotations(&painter, documentRegion, std::nullopt, canvasToView, d->baseImageView, d->baseImageViewOrigin);
+        painter.end();
+        annotationsNode->setTexture(window->createTextureFromImage(d->annotationsView, QQuickWindow::TextureHasAlphaChannel));
+        node->showAnnotations();
+    }
+    const auto annotationsRect = QRectF(QPointF(viewRect.topLeft()) / screenScale, QSizeF(viewRect.size()) / screenScale).translated(canvasToItem);
+    annotationsNode->setRect(annotationsRect);
 
-    setupImageNode(baseImageNode);
-    setupImageNode(annotationsNode);
+    if (const auto liveItem = documentPrivate->currentLiveItem()) {
+        auto wetInkNode = node->showWetInk(window);
+        wetInkNode->setView(annotationsRect, viewRect.size(), documentToView);
+        const auto fillShape = d->document->tool()->type() == AnnotationTool::EllipseTool ? WetInkNode::FillShape::Ellipse : WetInkNode::FillShape::Rectangle;
+        wetInkNode->setItem(liveItem, fillShape);
+    } else if (node->isWetInkShown() && (annotationsChanged || !documentPrivate->repaintDebouncer->isActive())) {
+        // The finished item has been painted into the annotations, which replace it in the same frame.
+        node->hideWetInk();
+    }
 
     return node;
+}
+
+void AnnotationViewportPrivate::checkViewChanged()
+{
+    const qreal scale = sceneScale();
+    const QRectF clip = q->clipRect();
+    if (scale == lastSceneScale && clip == lastClipRect) {
+        return;
+    }
+    if (scale != lastSceneScale && document && q->window()) {
+        const qreal textureScale = std::min(scale * q->window()->effectiveDevicePixelRatio(), document->imageDpr());
+        if (!qFuzzyCompare(textureScale, baseImageTextureScale)) {
+            baseImageRescaleTimer->start();
+        }
+    }
+    lastSceneScale = scale;
+    lastClipRect = clip;
+    q->update();
 }
 
 void AnnotationViewport::itemChange(ItemChange change, const ItemChangeData &value)
 {
     if (change == ItemDevicePixelRatioHasChanged) {
         d->updateBaseImageTexture = true;
-        d->updateAnnotationsTexture = true;
+        d->annotationsView = {};
         update();
+    } else if (change == ItemSceneChange) {
+        QObject::disconnect(d->afterAnimatingConnection);
+        if (value.window) {
+            d->afterAnimatingConnection = connect(value.window, &QQuickWindow::afterAnimating, this, [this] {
+                d->checkViewChanged();
+            });
+        }
     }
     QQuickItem::itemChange(change, value);
 }

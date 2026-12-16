@@ -278,6 +278,16 @@ Q_SIGNALS:
      * Emitted after graphics have been updated.
      */
     void repainted(AnnotationDocument::RepaintTypes types);
+    /*!
+     * Emitted when the item being drawn changed while viewports render it directly,
+     * and when it is finished.
+     */
+    void liveItemChanged();
+    /*!
+     * Emitted when annotations inside \a documentRegion changed.
+     * The region uses untransformed document coordinates.
+     */
+    void annotationsRegionChanged(const QRegion &documentRegion);
 
 private:
     friend class AnnotationDocumentPrivate;

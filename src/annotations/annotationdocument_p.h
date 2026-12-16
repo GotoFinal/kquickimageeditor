@@ -80,13 +80,31 @@ public:
     QImage baseImageCache;
     // An image containing just the annotations.
     // It is separate so that we don't need to keep repainting the image underneath.
+    // Viewports render annotations at screen resolution themselves, so this full resolution
+    // image is only brought up to date when it is requested.
     QImage annotationsImage;
+    bool annotationsImageStale = false;
+    static constexpr int MaxRepaintRegionRects = 64;
 
     // A temporary version of the item we want to edit so we can modify at will. This will be used
     // instead of the original item when rendering, but the original item will remain in history
     // until the changes are committed.
     HistoryItem::shared_ptr tempItem;
     History history;
+
+    // The item being drawn while viewports render it themselves (wet ink).
+    // Until finishItem(), only its geometry is kept up to date and it isn't painted into images.
+    HistoryItem::shared_ptr liveItem;
+    // Set by viewports that can render live items.
+    bool liveItemsSupported = false;
+    HistoryItem::const_shared_ptr currentLiveItem() const
+    {
+        return liveItem && history.currentItem() == liveItem ? liveItem : nullptr;
+    }
+    bool canBeLive(const Traits::OptTuple &traits) const;
+
+    // Creates the interactive path on a worker thread. It can be slow for long freehand strokes.
+    void createInteractivePathLater(const HistoryItem::shared_ptr &item);
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
         : q(q)
@@ -124,7 +142,18 @@ public:
     // Paint the annotations intersecting the region.
     // The region is expected to be in image coordinates.
     // If the span is not set, all annotations intersecting the region will be painted.
-    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, std::optional<History::SubRange> range = std::nullopt) const;
+    // canvasTransform maps canvas logical coordinates to the painter's device.
+    // Highlighters are painted over backdrop, or over the canvas base image if it is null.
+    // backdrop is in canvas logical coordinates, starting at backdropOrigin.
+    void paintAnnotations(QPainter *painter,
+                          const QRegion &imageRegion,
+                          std::optional<History::SubRange> range = std::nullopt,
+                          const QTransform &canvasTransform = {},
+                          const QImage &backdrop = {},
+                          const QPointF &backdropOrigin = {}) const;
+
+    // Paint the pending repaint region into annotationsImage.
+    void syncAnnotationsImage();
 
     // Get an image that only uses a part of the history.
     QImage rangeImage(History::SubRange range) const;

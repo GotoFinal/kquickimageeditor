@@ -17,6 +17,7 @@
 #include <QScreen>
 #include <QThread>
 #include <QTimer>
+#include <QtConcurrentRun>
 #include <memory>
 #include <source_location>
 
@@ -55,30 +56,10 @@ struct UpdateImages {
             return item && (std::get<Traits::Highlight::Opt>(item->traits()) || blurOrPixelate());
         });
         if (updateAnnotations) {
-            d->annotationsImage = UtilsNS::defaultImage(d->imageSize, d->imageDpr);
-        }
-    }
-    inline void updateAnnotationsImage() const
-    {
-        if (d->history.undoList().empty() && d->history.redoList().empty()) {
             d->annotationsImage = {};
-            return;
-        } else if (d->annotationsImage.isNull()) {
-            d->annotationsImage = UtilsNS::defaultImage(d->imageSize, d->imageDpr);
+            d->repaintRegion = d->invertedTransform.mapRect(d->canvasRect).toAlignedRect();
+            d->annotationsImageStale = true;
         }
-        QPainter painter(&d->annotationsImage);
-        painter.setTransform(d->renderTransform.toTransform());
-        // Set clip region to prevent over-painting shadows or semi-transparent annotations near the region.
-        painter.setClipRegion(d->repaintRegion);
-        // Clear mode is needed to actually clear the region.
-        painter.setCompositionMode(QPainter::CompositionMode_Clear);
-        // The painter is clipped to the region, so we can just use eraseRect.
-        painter.eraseRect(d->repaintRegion.boundingRect());
-        // Restore default composition mode.
-        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        d->paintAnnotations(&painter, d->repaintRegion);
-        painter.end();
-        d->repaintRegion = {};
     }
     inline Types operator()() const
     {
@@ -89,17 +70,44 @@ struct UpdateImages {
             updateBaseImage();
         }
         if (types.testFlag(Type::Annotations)) {
-            updateAnnotationsImage();
+            d->annotationsImageStale = true;
         }
         d->repaintTypes = Type::NoTypes;
         d->repaintTypes.notify_all();
         // could be in a different thread
-        QMetaObject::invokeMethod(d->q, [this] {
-            Q_EMIT d->q->repainted(types);
+        QMetaObject::invokeMethod(d->q, [q = d->q, types = types] {
+            Q_EMIT q->repainted(types);
         });
         return types;
     }
 };
+
+void AnnotationDocumentPrivate::syncAnnotationsImage()
+{
+    if (!annotationsImageStale) {
+        return;
+    }
+    annotationsImageStale = false;
+    if (history.undoList().empty() && history.redoList().empty()) {
+        annotationsImage = {};
+        return;
+    } else if (annotationsImage.size() != imageSize || annotationsImage.devicePixelRatio() != imageDpr) {
+        annotationsImage = UtilsNS::defaultImage(imageSize, imageDpr);
+    }
+    QPainter painter(&annotationsImage);
+    painter.setTransform(renderTransform.toTransform());
+    // Set clip region to prevent over-painting shadows or semi-transparent annotations near the region.
+    painter.setClipRegion(repaintRegion);
+    // Clear mode is needed to actually clear the region.
+    painter.setCompositionMode(QPainter::CompositionMode_Clear);
+    // The painter is clipped to the region, so we can just use eraseRect.
+    painter.eraseRect(repaintRegion.boundingRect());
+    // Restore default composition mode.
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    paintAnnotations(&painter, repaintRegion);
+    painter.end();
+    repaintRegion = {};
+}
 
 inline void syncImages(AnnotationDocumentPrivate *d)
 {
@@ -428,6 +436,9 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
 
 void AnnotationDocument::clearAnnotations()
 {
+    if (d->liveItem) {
+        finishItem();
+    }
     auto wasModified = d->history.isModified();
     d->setTransform({});
     auto result = d->history.clearLists();
@@ -458,7 +469,7 @@ void AnnotationDocumentPrivate::paintImageView(QPainter *painter, const QImage &
         return;
     }
     // Enable smooth transform for fractional scales.
-    painter->setRenderHint(QPainter::SmoothPixmapTransform, fmod(imageDpr, 1) != 0);
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, fmod(imageDpr, 1) != 0 || painter->transform().type() > QTransform::TxTranslate);
     if (viewport.isNull()) {
         painter->drawImage(QPointF{0, 0}, image);
     } else {
@@ -466,7 +477,12 @@ void AnnotationDocumentPrivate::paintImageView(QPainter *painter, const QImage &
     }
 }
 
-void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegion &region, std::optional<History::SubRange> range) const
+void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter,
+                                                 const QRegion &region,
+                                                 std::optional<History::SubRange> range,
+                                                 const QTransform &canvasTransform,
+                                                 const QImage &backdrop,
+                                                 const QPointF &backdropOrigin) const
 {
     if (!painter || region.isEmpty()) {
         return;
@@ -505,16 +521,22 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
             }
         }
         auto transform = painter->transform();
-        painter->setTransform({});
-        paintImageView(painter, q->canvasBaseImage());
+        painter->setTransform(canvasTransform);
+        if (backdrop.isNull()) {
+            paintImageView(painter, q->canvasBaseImage());
+        } else {
+            painter->setRenderHint(QPainter::SmoothPixmapTransform);
+            painter->drawImage(backdropOrigin, backdrop);
+        }
         painter->setTransform(transform);
         if (hasDifferentClip) {
             painter->setClipRegion(oldRegion);
         }
     }
+    const auto live = currentLiveItem();
     for (auto it = begin; it != end; ++it) {
         const auto item = *it;
-        if (!history.itemVisible(item)) {
+        if (!history.itemVisible(item) || item == live) {
             continue;
         }
         // Render the temporary item instead if this item is selected.
@@ -538,7 +560,8 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         // Draw the shadow if existent
         auto &shadow = std::get<Traits::Shadow::Opt>(renderedItem->traits());
         if (shadow && shadow->enabled) {
-            QImage image = Utils::shapeShadow(renderedItem->traits());
+            const qreal paintScale = std::sqrt(std::abs(painter->transform().determinant())) * painter->device()->devicePixelRatio();
+            QImage image = Utils::shapeShadow(renderedItem->traits(), paintScale);
             painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
             painter->drawImage({visual->rect.topLeft(), image.deviceIndependentSize()}, image);
         }
@@ -595,18 +618,20 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
 
 QImage AnnotationDocument::annotationsImage() const
 {
+    syncImages(d.get());
+    d->syncAnnotationsImage();
     return d->annotationsImage;
 }
 
 QImage AnnotationDocument::renderToImage() const
 {
-    syncImages(d.get());
-    if (d->annotationsImage.isNull()) {
+    const auto annotations = annotationsImage();
+    if (annotations.isNull()) {
         return d->baseImageCache;
     }
     auto image = d->baseImageCache;
     QPainter painter(&image);
-    d->paintImageView(&painter, annotationsImage());
+    d->paintImageView(&painter, annotations);
     painter.end();
     return image;
 }
@@ -684,6 +709,9 @@ HistoryItem::const_shared_ptr AnnotationDocumentPrivate::itemAt(const QRectF &re
 
 void AnnotationDocument::undo()
 {
+    if (d->liveItem) {
+        finishItem();
+    }
     const auto &undoList = d->history.undoList();
     const auto undoCount = undoList.size();
     if (!undoCount) {
@@ -750,6 +778,9 @@ void AnnotationDocument::undo()
 
 void AnnotationDocument::redo()
 {
+    if (d->liveItem) {
+        finishItem();
+    }
     const auto &redoList = d->history.redoList();
     if (redoList.empty()) {
         return;
@@ -799,6 +830,9 @@ bool isAnyOfToolType(AnnotationTool::Tool type, auto... args)
 
 void AnnotationDocument::beginItem(const QPointF &point)
 {
+    if (d->liveItem) {
+        finishItem();
+    }
     if (!d->tool->isCreationTool()) {
         return;
     }
@@ -865,7 +899,12 @@ void AnnotationDocument::beginItem(const QPointF &point)
     Traits::initOptTuple(temp.traits());
 
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
-    d->setRepaintRegion(newItem->renderRect());
+    if (d->liveItemsSupported && d->canBeLive(newItem->traits())) {
+        d->liveItem = newItem;
+        Q_EMIT liveItemChanged();
+    } else {
+        d->setRepaintRegion(newItem->renderRect());
+    }
     d->addItem(newItem);
     d->selectedItemWrapper->d->setSelectedItem(newItem);
     if (!wasModified) {
@@ -876,13 +915,16 @@ void AnnotationDocument::beginItem(const QPointF &point)
 void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions options)
 {
     const auto &currentItem = d->history.currentItem();
-    bool isSelected = d->selectedItemWrapper->d->selectedItem == currentItem;
+    const bool isLive = d->currentLiveItem() != nullptr;
+    bool isSelected = !isLive && d->selectedItemWrapper->d->selectedItem == currentItem;
     const auto &item = isSelected ? d->tempItem : currentItem;
     if (!d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
         return;
     }
 
-    d->setRepaintRegion(item->renderRect());
+    if (!isLive) {
+        d->setRepaintRegion(item->renderRect());
+    }
     auto &geometry = std::get<Traits::Geometry::Opt>(item->traits());
     auto &path = geometry->path;
     const auto toolType = d->tool->type();
@@ -994,6 +1036,12 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         return;
     }
 
+    if (isLive) {
+        // The other traits are only needed once the item is finished.
+        Q_EMIT liveItemChanged();
+        return;
+    }
+
     Traits::clearForInit(item->traits());
     Traits::fastInitOptTuple(item->traits());
 
@@ -1007,16 +1055,33 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
 
 void AnnotationDocument::finishItem()
 {
-    const auto &currentItem = d->history.currentItem();
+    const auto currentItem = d->history.currentItem();
     bool isSelected = d->selectedItemWrapper->d->selectedItem == currentItem;
+    if (const auto liveItem = std::exchange(d->liveItem, nullptr)) {
+        Traits::clearForInit(liveItem->traits());
+        Traits::fastInitOptTuple(liveItem->traits());
+        d->createInteractivePathLater(liveItem);
+        d->setRepaintRegion(liveItem->renderRect());
+        Q_EMIT liveItemChanged();
+        if (liveItem == currentItem && isSelected) {
+            d->selectedItemWrapper->d->reset();
+            d->selectedItemWrapper->d->setSelectedItem(currentItem);
+            Q_EMIT selectedItemWrapperChanged();
+        }
+        return;
+    }
+
     const auto &item = isSelected ? d->tempItem : currentItem;
     if (!d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
         return;
     }
 
-    Traits::initOptTuple(item->traits());
+    Traits::fastInitOptTuple(item->traits());
     if (isSelected) {
         *currentItem = *item;
+    }
+    d->createInteractivePathLater(currentItem);
+    if (isSelected) {
         d->selectedItemWrapper->d->reset();
         d->selectedItemWrapper->d->setSelectedItem(currentItem);
         Q_EMIT selectedItemWrapperChanged(); // re-evaluate qml bindings
@@ -1063,8 +1128,60 @@ void AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item)
     }
 }
 
+bool AnnotationDocumentPrivate::canBeLive(const Traits::OptTuple &traits) const
+{
+    using enum AnnotationTool::Tool;
+    if (!isAnyOfToolType(tool->type(), FreehandTool, HighlighterTool, LineTool, ArrowTool, RectangleTool, EllipseTool)) {
+        return false;
+    }
+    const auto &fill = std::get<Traits::Fill::Opt>(traits);
+    const auto &stroke = std::get<Traits::Stroke::Opt>(traits);
+    if (!std::get<Traits::Geometry::Opt>(traits) || std::get<Traits::Text::Opt>(traits)) {
+        return false;
+    }
+    if (fill) {
+        const auto *brush = std::get_if<Traits::Fill::Brush>(&fill.value());
+        if (!brush || (brush->style() != Qt::NoBrush && brush->style() != Qt::SolidPattern)) {
+            return false;
+        }
+    }
+    if (stroke && stroke->pen.brush().style() != Qt::SolidPattern) {
+        return false;
+    }
+    // Viewports draw highlights with min blending, which only equals darkening for opaque colors.
+    return !std::get<Traits::Highlight::Opt>(traits) || (stroke && stroke->pen.color().alpha() == 255);
+}
+
+void AnnotationDocumentPrivate::createInteractivePathLater(const HistoryItem::shared_ptr &item)
+{
+    auto &interactive = std::get<Traits::Interactive::Opt>(item->traits());
+    if (!interactive) {
+        return;
+    }
+    // Items with an empty path are invalid, so use a similar one until the exact one is ready.
+    const auto &stroke = std::get<Traits::Stroke::Opt>(item->traits());
+    const auto &geometry = std::get<Traits::Geometry::Opt>(item->traits());
+    interactive->path = stroke && stroke->isValid() ? stroke->path : Traits::minPath(geometry->path);
+    QtConcurrent::run([traits = item->traits()] {
+        return Traits::createInteractivePath(traits);
+    }).then(q, [weakItem = HistoryItem::weak_ptr(item), placeholder = interactive->path](const QPainterPath &path) {
+        const auto item = weakItem.lock();
+        if (!item) {
+            return;
+        }
+        auto &interactive = std::get<Traits::Interactive::Opt>(item->traits());
+        if (interactive && interactive->path == placeholder) {
+            interactive->path = path;
+        }
+    });
+}
+
 void AnnotationDocumentPrivate::setRepaintRegion(const QRectF &rect, AnnotationDocument::RepaintTypes types)
 {
+    // Live items are rendered by the viewports and painted into images once finished.
+    if (types == AnnotationDocument::RepaintType::Annotations && currentLiveItem()) {
+        return;
+    }
     if (rect.isNull() || !canvasRect.intersects(transform.mapRect(rect))) {
         // No point in trying to transform or add to the region if not in the canvas rect.
         return;
@@ -1088,11 +1205,19 @@ void AnnotationDocumentPrivate::setRepaintRegion(const QRectF &rect, AnnotationD
     const auto oldTypes = this->repaintTypes.load(std::memory_order_relaxed);
     const bool emitRepaintNeeded = repaintRegion.isEmpty() || !oldTypes.testFlags(types);
     repaintRegion += biggerRect;
+    // The region keeps growing until the full resolution annotations image is next needed.
+    if (repaintRegion.rectCount() > MaxRepaintRegionRects) {
+        repaintRegion = repaintRegion.boundingRect();
+    }
+    const bool annotationsChanged = types.testFlag(AnnotationDocument::RepaintType::Annotations);
     types |= oldTypes;
     this->repaintTypes = types;
     this->repaintTypes.notify_all();
     if (emitRepaintNeeded) {
         Q_EMIT q->repaintNeeded(types);
+    }
+    if (annotationsChanged) {
+        Q_EMIT q->annotationsRegionChanged(QRegion(biggerRect));
     }
 }
 
@@ -1101,11 +1226,15 @@ void AnnotationDocumentPrivate::setRepaintRegion(AnnotationDocument::RepaintType
     const auto oldTypes = this->repaintTypes.load(std::memory_order_relaxed);
     const bool emitRepaintNeeded = repaintRegion.isEmpty() || !oldTypes.testFlags(types);
     repaintRegion = invertedTransform.mapRect(canvasRect).toAlignedRect();
+    const bool annotationsChanged = types.testFlag(AnnotationDocument::RepaintType::Annotations);
     types |= oldTypes;
     this->repaintTypes = types;
     this->repaintTypes.notify_all();
     if (emitRepaintNeeded) {
         Q_EMIT q->repaintNeeded(types);
+    }
+    if (annotationsChanged) {
+        Q_EMIT q->annotationsRegionChanged(repaintRegion);
     }
 }
 
