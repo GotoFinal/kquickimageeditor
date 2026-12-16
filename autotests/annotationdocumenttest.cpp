@@ -13,6 +13,7 @@ class AnnotationDocumentTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void testGrayImage();
     void testSingularColorMatrixUndo();
     void testColorAdjustmentOrder();
 };
@@ -20,6 +21,19 @@ private Q_SLOTS:
 namespace
 {
 constexpr QSize ImageSize{400, 300};
+}
+
+void AnnotationDocumentTest::testGrayImage()
+{
+    QImage image(ImageSize, QImage::Format_Grayscale8);
+    image.fill(QColor(100, 100, 100));
+    image.setColorSpace(QColorSpace(QColorSpace(QColorSpace::SRgb).whitePoint(), QColorSpace::TransferFunction::SRgb));
+    AnnotationDocument document;
+    document.setBaseImage(image);
+
+    const QImage rendered = document.renderToImage();
+    QCOMPARE(rendered.colorSpace().colorModel(), QColorSpace::ColorModel::Rgb);
+    QCOMPARE(rendered.pixelColor(10, 10), QColor(100, 100, 100));
 }
 
 void AnnotationDocumentTest::testSingularColorMatrixUndo()

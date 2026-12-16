@@ -240,10 +240,18 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     if (d->originalCacheKey == image.cacheKey()) {
         return;
     }
-    d->baseImage = image;
     d->originalCacheKey = image.cacheKey();
-    d->baseImage.convertTo(Utils::formatForQPainter(image.format()));
-    const auto baseCS = UtilsNS::imageColorSpace(image);
+    auto baseCS = UtilsNS::imageColorSpace(image);
+    const auto format = Utils::formatForQPainter(image.format());
+    // QPainter only paints RGB, so gray and CMYK images are converted to sRGB.
+    if (baseCS.colorModel() != QColorSpace::ColorModel::Rgb) {
+        d->baseImage = image;
+        d->baseImage.setColorSpace(baseCS);
+        d->baseImage = d->baseImage.convertedToColorSpace(QColorSpace::SRgb, format);
+        baseCS = QColorSpace::SRgb;
+    } else {
+        d->baseImage = image.convertedTo(format);
+    }
     d->baseImage.setColorSpace(baseCS);
     d->colorMatrix = {};
     d->gammaAdjustment = 1.0f;
