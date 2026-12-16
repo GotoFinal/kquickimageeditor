@@ -26,7 +26,8 @@ We will refer to these rows as `r4[0…3]`, `g4[0…3]`, `b4[0…3]` and `w4[0�
 `w4[0…2]` can attenuate red, green and blue. `w4[3]` is a global divisor.
 With a floating point grayscale image, `w4` would work like this:
 ```c++
-// With only 1 channel, we use red for transformations.
+// A gray image is mapped as colors with equal red, green and blue, and the
+// result is the average of the three. This shows how the red result is computed.
 // This constructor is column-major, but operations are row-major.
 //     QMatrix4x4{  r4,   g4,   b4,   w4}: "Rows", but laid out like columns.
 QMatrix4x4 matrix{0.5f, 0.0f, 0.0f,-0.5f, // red scale, _, _, red attenuation

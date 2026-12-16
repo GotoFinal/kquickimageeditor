@@ -40,7 +40,7 @@ add_executable(coloradjustmenttest_bin
     ../src/annotations/coloradjustment.cpp
 )
 target_include_directories(coloradjustmenttest_bin PRIVATE ../src/annotations)
-target_link_libraries(coloradjustmenttest_bin PRIVATE Qt::Test Qt::Gui)
+target_link_libraries(coloradjustmenttest_bin PRIVATE Qt::Test Qt::Gui Qt::Concurrent)
 ecm_mark_as_test(coloradjustmenttest_bin)
 add_test(NAME coloradjustmenttest COMMAND coloradjustmenttest_bin)
 # Timeout after 10 seconds in case it hangs.

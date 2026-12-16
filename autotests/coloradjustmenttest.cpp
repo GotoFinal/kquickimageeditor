@@ -5,6 +5,8 @@
 #include "stackblurtest_helpers.h"
 #include <QColor>
 #include <QColorSpace>
+#include <QColorTransform>
+#include <QRgbaFloat>
 #include <QImage>
 #include <QObject>
 #include <QTest>
@@ -16,6 +18,8 @@ class ColorAdjustmentTest : public QObject
     Q_OBJECT
 private Q_SLOTS:
     void test();
+    void testMatchesReference_data();
+    void testMatchesReference();
 };
 
 void ColorAdjustmentTest::test()
@@ -156,6 +160,67 @@ void ColorAdjustmentTest::test()
     mat.translate(0.1, 0.1, 0.1);
     ColorAdjustment::adjust(img, mat);
     img.save("./test.png"_L1, "PNG");
+}
+
+void ColorAdjustmentTest::testMatchesReference_data()
+{
+    QTest::addColumn<QImage::Format>("format");
+    QTest::addColumn<int>("tolerance");
+    QTest::newRow("RGB32") << QImage::Format_RGB32 << 1;
+    QTest::newRow("ARGB32") << QImage::Format_ARGB32 << 1;
+    QTest::newRow("ARGB32_Premultiplied") << QImage::Format_ARGB32_Premultiplied << 2;
+    QTest::newRow("RGBA8888") << QImage::Format_RGBA8888 << 1;
+    QTest::newRow("RGBA64") << QImage::Format_RGBA64 << 1;
+    QTest::newRow("RGBA64_Premultiplied") << QImage::Format_RGBA64_Premultiplied << 1;
+    QTest::newRow("RGBA32FPx4") << QImage::Format_RGBA32FPx4 << 1;
+    QTest::newRow("Grayscale8") << QImage::Format_Grayscale8 << 1;
+}
+
+void ColorAdjustmentTest::testMatchesReference()
+{
+    QFETCH(QImage::Format, format);
+    QFETCH(int, tolerance);
+    QImage image(400, 300, format);
+    image.setColorSpace(QColorSpace::SRgb);
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            image.setPixelColor(x, y, QColor(x * 255 / 399, y * 255 / 299, (x + y) % 256, 128 + (x * y) % 128));
+        }
+    }
+    QMatrix4x4 matrix(1.2f, 0.1f, -0.05f, -0.01f, //
+                      0.0f, 0.9f, 0.1f, 0.02f,
+                      0.05f, 0.0f, 1.1f, 0.0f,
+                      0.0f, 0.0f, 0.0f, 1.0f);
+    constexpr float gamma = 1.3f;
+    QImage adjusted = image;
+    ColorAdjustment::adjust(adjusted, matrix, gamma);
+    QCOMPARE(adjusted.format(), format);
+
+    const QColorSpace linear = QColorSpace(QColorSpace::SRgb).withTransferFunction(QColorSpace::TransferFunction::Linear);
+    const QColorTransform toLinear = QColorSpace(QColorSpace::SRgb).transformationToColorSpace(linear);
+    const QColorTransform toSRgb = linear.transformationToColorSpace(QColorSpace::SRgb);
+    const bool gray = format == QImage::Format_Grayscale8;
+    int worst = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const QColor original = image.pixelColor(x, y);
+            QRgbaFloat32 color = toLinear.map(QRgbaFloat32{float(original.redF()), float(original.greenF()), float(original.blueF()), 1.0f});
+            const QVector3D mapped = matrix.map(QVector3D(color.r, color.g, color.b));
+            color = {mapped.x(), mapped.y(), mapped.z(), 1.0f};
+            if (gray) {
+                color.r = color.g = color.b = (mapped.x() + mapped.y() + mapped.z()) / 3;
+            }
+            for (float *channel : {&color.r, &color.g, &color.b}) {
+                *channel = std::pow(std::clamp(*channel, 0.0f, 1.0f), 1 / gamma);
+            }
+            color = toSRgb.map(color);
+            const QColor result = adjusted.pixelColor(x, y);
+            for (const auto [expected, actual] : {std::pair{color.r, result.redF()}, {color.g, result.greenF()}, {color.b, result.blueF()}}) {
+                worst = std::max(worst, int(std::lround(std::abs(expected - actual) * 255)));
+            }
+        }
+    }
+    QVERIFY2(worst <= tolerance, qPrintable(QString::number(worst)));
 }
 
 QTEST_GUILESS_MAIN(ColorAdjustmentTest)

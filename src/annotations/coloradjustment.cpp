@@ -11,11 +11,53 @@
 #include <QImage>
 #include <QRgb>
 #include <QRgbaFloat>
+#include <QtConcurrentMap>
+
+#include <array>
+#include <vector>
 
 using namespace UtilsNS;
 
 namespace ColorAdjustment
 {
+namespace
+{
+// Linear values are encoded through a table of this size with interpolation,
+// which is precise to a fraction of an 8-bit step even right above black.
+constexpr size_t EncodeTableSize = 16384;
+// Enough work per thread to outweigh starting it.
+constexpr size_t PixelsPerTask = 1 << 16;
+
+// A function on 0 to 1, sampled in even steps and read with linear interpolation.
+struct Curve {
+    std::vector<float> values;
+
+    float operator()(float x) const
+    {
+        const float position = std::clamp(x, 0.0f, 1.0f) * (values.size() - 1);
+        const size_t index = std::min(size_t(position), values.size() - 2);
+        const float fraction = position - index;
+        return values[index] + (values[index + 1] - values[index]) * fraction;
+    }
+};
+
+// Curves for red, green and blue, from mapping gray values.
+std::array<Curve, 3> sampleCurves(size_t size, auto &&map)
+{
+    std::array<Curve, 3> curves;
+    for (auto &curve : curves) {
+        curve.values.resize(size);
+    }
+    for (size_t i = 0; i < size; ++i) {
+        const float x = float(i) / (size - 1);
+        const QRgbaFloat32 color = map(QRgbaFloat32{x, x, x, 1.0f});
+        curves[0].values[i] = color.r;
+        curves[1].values[i] = color.g;
+        curves[2].values[i] = color.b;
+    }
+    return curves;
+}
+}
 
 template<MatrixFlag_ut MF, bool AdjustGamma, bool ConvertColorSpace>
 void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTransform toLinear, QColorTransform toOriginal)
@@ -52,95 +94,19 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
         static_assert(max <= std::numeric_limits<M_t>::max());
         constexpr M_t invMaxF = _1 / max;
         const M_t gammaPow = _1 / gamma;
-        if constexpr (Info::channelCount == 1) {
-            const Mat2XW<MF, M_t> matrix{// clang-format off
-                qMat4(0,0), qMat4(0,3),
-                qMat4(3,0), qMat4(3,3)
-            }; // clang-format on
-            constexpr M_t _3{3};
-            for (size_t i = 0; i < totalChannels; ++i) {
-                M_t color = data[i];
-                if constexpr (std::integral<C_t>) {
-                    color *= invMaxF;
-                }
-                if constexpr (ConvertColorSpace) {
-                    auto rgba = toLinear.map(RGBA_t{color, color, color, _1});
-                    color = (rgba.r + rgba.g + rgba.b) / _3;
-                }
-                if constexpr (!IsIdentity<MF>) {
-                    const auto [x, w] = mapMatVecXW(matrix, VecXW<M_t>{color, _1});
-                    // clamp before applying gamma to match the preview shader's logic
-                    color = std::clamp(x / w, _0, _1);
-                }
-                if constexpr (AdjustGamma) {
-                    color = std::pow(color, gammaPow);
-                }
-                if constexpr (ConvertColorSpace) {
-                    auto rgba = toOriginal.map(RGBA_t{color, color, color, _1});
-                    color = (rgba.r + rgba.g + rgba.b) / _3;
-                }
-                if constexpr (std::integral<C_t>) {
-                    data[i] = std::lround(color * max);
-                } else {
-                    data[i] = color;
-                }
-            }
-        } else if constexpr (Info::channelCount == 4) {
-            using Mat4XYZW = Mat4XYZW<MF, M_t>;
-            const Mat4XYZW matrix{// clang-format off
-                qMat4(0,0), qMat4(0,1), qMat4(0,2), qMat4(0,3),
-                qMat4(1,0), qMat4(1,1), qMat4(1,2), qMat4(1,3),
-                qMat4(2,0), qMat4(2,1), qMat4(2,2), qMat4(2,3),
-                qMat4(3,0), qMat4(3,1), qMat4(3,2), qMat4(3,3)
-            }; // clang-format on
-            for (auto i = Info::channelIndices; i.a < totalChannels; i += Info::channelCount) {
-                if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
-                    // No point in doing anything with a color that will become
-                    // {0,0,0,0} after re-premultiplying.
-                    if (data[i.a] == C_t{0}) {
-                        continue;
-                    }
-                }
-                RGBA_t color;
-                M_t alpha;
-                if constexpr (std::integral<C_t>) {
-                    color.r = data[i.r] * invMaxF;
-                    color.g = data[i.g] * invMaxF;
-                    color.b = data[i.b] * invMaxF;
-                } else {
-                    color.r = data[i.r];
-                    color.g = data[i.g];
-                    color.b = data[i.b];
-                }
-                color.a = 1.0f;
-                if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
-                    if constexpr (std::integral<C_t>) {
-                        alpha = data[i.a] * invMaxF;
-                    } else {
-                        alpha = data[i.a];
-                    }
-                    color.r = color.r / alpha;
-                    color.g = color.g / alpha;
-                    color.b = color.b / alpha;
-                }
-                // Do the colorspace map after converting the color to floating
-                // point values to preserve precision.
-                if constexpr (ConvertColorSpace) {
-                    color = toLinear.map(color);
-                }
-                if constexpr (!IsIdentity<MF>) {
-                    color = mapMatVecXYZW(matrix, color);
-                    if constexpr (Mat4XYZW::flags.testFlag(MF_Perspective)) {
-                        color.r = color.r / color.a;
-                        color.g = color.g / color.a;
-                        color.b = color.b / color.a;
-                        color.a = _1;
-                    }
-                    // clamp before applying gamma to match the preview shader's logic
-                    color.r = std::clamp(color.r, _0, _1);
-                    color.g = std::clamp(color.g, _0, _1);
-                    color.b = std::clamp(color.b, _0, _1);
-                }
+        // Integer channels have few values, so the colorspace conversions and gamma
+        // are looked up instead of computed for every pixel.
+        constexpr bool useCurves = std::integral<C_t>;
+        constexpr bool encodeWithCurves = useCurves && (AdjustGamma || ConvertColorSpace);
+        std::array<Curve, 3> decode;
+        std::array<Curve, 3> encode;
+        if constexpr (useCurves && ConvertColorSpace) {
+            decode = sampleCurves(size_t(max) + 1, [&](const QRgbaFloat32 &color) {
+                return toLinear.map(color);
+            });
+        }
+        if constexpr (encodeWithCurves) {
+            encode = sampleCurves(EncodeTableSize, [&](QRgbaFloat32 color) {
                 if constexpr (AdjustGamma) {
                     color.r = std::pow(color.r, gammaPow);
                     color.g = std::pow(color.g, gammaPow);
@@ -149,21 +115,159 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
                 if constexpr (ConvertColorSpace) {
                     color = toOriginal.map(color);
                 }
-                if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
-                    color.r = color.r * alpha;
-                    color.g = color.g * alpha;
-                    color.b = color.b * alpha;
-                }
-                if constexpr (std::integral<C_t>) {
-                    data[i.r] = std::lround(color.r * max);
-                    data[i.g] = std::lround(color.g * max);
-                    data[i.b] = std::lround(color.b * max);
-                } else {
-                    data[i.r] = color.r;
-                    data[i.g] = color.g;
-                    data[i.b] = color.b;
-                }
+                return color;
+            });
+        }
+        auto forEachRange = [&](auto &&process) {
+            const size_t pixelCount = totalChannels / Info::channelCount;
+            std::vector<std::pair<size_t, size_t>> ranges;
+            for (size_t first = 0; first < pixelCount; first += PixelsPerTask) {
+                ranges.emplace_back(first, std::min(first + PixelsPerTask, pixelCount));
             }
+            if (ranges.size() <= 1) {
+                std::ranges::for_each(ranges, process);
+            } else {
+                QtConcurrent::blockingMap(ranges, process);
+            }
+        };
+        if constexpr (Info::channelCount == 1) {
+            // The average of red, green and blue after mapping a gray color.
+            const auto rowsSum = [&](int column) {
+                return (qMat4(0, column) + qMat4(1, column) + qMat4(2, column)) / 3;
+            };
+            const Mat2XW<MF, M_t> matrix{// clang-format off
+                rowsSum(0) + rowsSum(1) + rowsSum(2), rowsSum(3),
+                qMat4(3,0) + qMat4(3,1) + qMat4(3,2), qMat4(3,3)
+            }; // clang-format on
+            constexpr M_t _3{3};
+            forEachRange([&](const std::pair<size_t, size_t> &range) {
+                for (size_t i = range.first; i < range.second; ++i) {
+                    M_t color = data[i];
+                    if constexpr (std::integral<C_t>) {
+                        color *= invMaxF;
+                    }
+                    if constexpr (useCurves && ConvertColorSpace) {
+                        color = (decode[0](color) + decode[1](color) + decode[2](color)) / _3;
+                    } else if constexpr (ConvertColorSpace) {
+                        auto rgba = toLinear.map(RGBA_t{color, color, color, _1});
+                        color = (rgba.r + rgba.g + rgba.b) / _3;
+                    }
+                    if constexpr (!IsIdentity<MF>) {
+                        const auto [x, w] = mapMatVecXW(matrix, VecXW<M_t>{color, _1});
+                        // clamp before applying gamma to match the preview shader's logic
+                        color = std::clamp(x / w, _0, _1);
+                    }
+                    if constexpr (encodeWithCurves) {
+                        color = (encode[0](color) + encode[1](color) + encode[2](color)) / _3;
+                    } else {
+                        if constexpr (AdjustGamma) {
+                            color = std::pow(color, gammaPow);
+                        }
+                        if constexpr (ConvertColorSpace) {
+                            auto rgba = toOriginal.map(RGBA_t{color, color, color, _1});
+                            color = (rgba.r + rgba.g + rgba.b) / _3;
+                        }
+                    }
+                    if constexpr (std::integral<C_t>) {
+                        data[i] = std::lround(color * max);
+                    } else {
+                        data[i] = color;
+                    }
+                }
+            });
+        } else if constexpr (Info::channelCount == 4) {
+            using Mat4XYZW = Mat4XYZW<MF, M_t>;
+            const Mat4XYZW matrix{// clang-format off
+                qMat4(0,0), qMat4(0,1), qMat4(0,2), qMat4(0,3),
+                qMat4(1,0), qMat4(1,1), qMat4(1,2), qMat4(1,3),
+                qMat4(2,0), qMat4(2,1), qMat4(2,2), qMat4(2,3),
+                qMat4(3,0), qMat4(3,1), qMat4(3,2), qMat4(3,3)
+            }; // clang-format on
+            forEachRange([&](const std::pair<size_t, size_t> &range) {
+                auto i = Info::channelIndices;
+                i += range.first * Info::channelCount;
+                for (; i.a < range.second * Info::channelCount; i += Info::channelCount) {
+                    if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
+                        // No point in doing anything with a color that will become
+                        // {0,0,0,0} after re-premultiplying.
+                        if (data[i.a] == C_t{0}) {
+                            continue;
+                        }
+                    }
+                    RGBA_t color;
+                    M_t alpha;
+                    if constexpr (std::integral<C_t>) {
+                        color.r = data[i.r] * invMaxF;
+                        color.g = data[i.g] * invMaxF;
+                        color.b = data[i.b] * invMaxF;
+                    } else {
+                        color.r = data[i.r];
+                        color.g = data[i.g];
+                        color.b = data[i.b];
+                    }
+                    color.a = 1.0f;
+                    if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
+                        if constexpr (std::integral<C_t>) {
+                            alpha = data[i.a] * invMaxF;
+                        } else {
+                            alpha = data[i.a];
+                        }
+                        color.r = color.r / alpha;
+                        color.g = color.g / alpha;
+                        color.b = color.b / alpha;
+                    }
+                    // Do the colorspace map after converting the color to floating
+                    // point values to preserve precision.
+                    if constexpr (useCurves && ConvertColorSpace) {
+                        color.r = decode[0](color.r);
+                        color.g = decode[1](color.g);
+                        color.b = decode[2](color.b);
+                    } else if constexpr (ConvertColorSpace) {
+                        color = toLinear.map(color);
+                    }
+                    if constexpr (!IsIdentity<MF>) {
+                        color = mapMatVecXYZW(matrix, color);
+                        if constexpr (Mat4XYZW::flags.testFlag(MF_Perspective)) {
+                            color.r = color.r / color.a;
+                            color.g = color.g / color.a;
+                            color.b = color.b / color.a;
+                            color.a = _1;
+                        }
+                        // clamp before applying gamma to match the preview shader's logic
+                        color.r = std::clamp(color.r, _0, _1);
+                        color.g = std::clamp(color.g, _0, _1);
+                        color.b = std::clamp(color.b, _0, _1);
+                    }
+                    if constexpr (encodeWithCurves) {
+                        color.r = encode[0](color.r);
+                        color.g = encode[1](color.g);
+                        color.b = encode[2](color.b);
+                    } else {
+                        if constexpr (AdjustGamma) {
+                            color.r = std::pow(color.r, gammaPow);
+                            color.g = std::pow(color.g, gammaPow);
+                            color.b = std::pow(color.b, gammaPow);
+                        }
+                        if constexpr (ConvertColorSpace) {
+                            color = toOriginal.map(color);
+                        }
+                    }
+                    if constexpr (Info::alphaPremultiplied == QPixelFormat::Premultiplied) {
+                        color.r = color.r * alpha;
+                        color.g = color.g * alpha;
+                        color.b = color.b * alpha;
+                    }
+                    if constexpr (std::integral<C_t>) {
+                        data[i.r] = std::lround(color.r * max);
+                        data[i.g] = std::lround(color.g * max);
+                        data[i.b] = std::lround(color.b * max);
+                    } else {
+                        data[i.r] = color.r;
+                        data[i.g] = color.g;
+                        data[i.b] = color.b;
+                    }
+                }
+            });
         }
     };
     auto execChannelInfo = [&]<ChannelType C_t>(C_t *data) {
@@ -186,7 +290,9 @@ void execTransform(QImage &image, const QMatrix4x4 &qMat4, float gamma, QColorTr
                     execPremultiplied.template operator()<BO, QPixelFormat::AtEnd>();
                 }
             };
-            if (pixelFormat.byteOrder() == QPixelFormat::LittleEndian) {
+            // Channels wider than a byte are stored in red, green, blue, alpha order,
+            // and the byte order only applies within each of them.
+            if (sizeof(C_t) == 1 && pixelFormat.byteOrder() == QPixelFormat::LittleEndian) {
                 execAlphaPos.template operator()<QPixelFormat::LittleEndian>();
             } else {
                 execAlphaPos.template operator()<QPixelFormat::BigEndian>();
