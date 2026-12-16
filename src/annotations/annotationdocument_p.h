@@ -5,6 +5,7 @@
 #pragma once
 
 #include "annotationdocument.h"
+#include "autoenhance.h"
 #include "history.h"
 #include <QTimer>
 
@@ -71,6 +72,9 @@ public:
     // The row order is red, green, blue, perspective/attenuation.
     QMatrix4x4 colorMatrix;
     float gammaAdjustment = 1.0f;
+    // The full auto enhance adjustment for the canvas base image with this cache key.
+    qint64 autoEnhanceCacheKey = 0;
+    AutoEnhance::Adjustment autoEnhance;
 
     // stores separately so we can compare the original base image to new base images
     qint64 originalCacheKey = 0;

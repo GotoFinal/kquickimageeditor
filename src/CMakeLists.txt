@@ -65,6 +65,8 @@ target_sources(KQuickImageEditor PRIVATE
     annotations/wetinknode.h
     annotations/coloradjustment.cpp
     annotations/coloradjustment.h
+    annotations/autoenhance.cpp
+    annotations/autoenhance.h
 
     commands/undocommand.cpp
     commands/undocommand.h

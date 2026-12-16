@@ -62,3 +62,14 @@ target_link_libraries(annotationdocumenttest_bin PRIVATE Qt::Test Qt::Gui KQuick
 ecm_mark_as_test(annotationdocumenttest_bin)
 add_test(NAME annotationdocumenttest COMMAND annotationdocumenttest_bin)
 set_tests_properties(annotationdocumenttest PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(autoenhancetest_bin
+    autoenhancetest.cpp
+    ../src/annotations/autoenhance.cpp
+    ../src/annotations/coloradjustment.cpp
+)
+target_include_directories(autoenhancetest_bin PRIVATE ../src/annotations)
+target_link_libraries(autoenhancetest_bin PRIVATE Qt::Test Qt::Gui Qt::Concurrent)
+ecm_mark_as_test(autoenhancetest_bin)
+add_test(NAME autoenhancetest COMMAND autoenhancetest_bin)
+set_tests_properties(autoenhancetest PROPERTIES TIMEOUT 60)

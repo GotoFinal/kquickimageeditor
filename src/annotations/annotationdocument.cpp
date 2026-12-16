@@ -533,6 +533,17 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
     d->setColorAdjustment(colorAdjustment.matrix, colorAdjustment.gamma);
 }
 
+QVariantMap AnnotationDocument::autoColorAdjustment(qreal strength) const
+{
+    d->syncImages();
+    if (d->autoEnhanceCacheKey != d->baseImageCache.cacheKey()) {
+        d->autoEnhanceCacheKey = d->baseImageCache.cacheKey();
+        d->autoEnhance = AutoEnhance::analyze(d->baseImageCache);
+    }
+    const auto adjustment = AutoEnhance::withStrength(d->autoEnhance, std::clamp(strength, 0.0, 1.0));
+    return {{u"matrix"_s, adjustment.matrix}, {u"gamma"_s, adjustment.gamma}};
+}
+
 void AnnotationDocument::clearAnnotations()
 {
     if (d->liveItem) {

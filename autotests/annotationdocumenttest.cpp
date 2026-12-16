@@ -290,6 +290,7 @@ void AnnotationDocumentTest::testGrayImage()
     const QImage rendered = document.renderToImage();
     QCOMPARE(rendered.colorSpace().colorModel(), QColorSpace::ColorModel::Rgb);
     QCOMPARE(rendered.pixelColor(10, 10), QColor(100, 100, 100));
+    QVERIFY(!document.autoColorAdjustment()[u"matrix"_s].value<QMatrix4x4>().isIdentity());
 }
 
 void AnnotationDocumentTest::testSingularColorMatrixUndo()

@@ -209,6 +209,16 @@ public:
     Q_INVOKABLE void straighten(qreal degrees);
 
     /*!
+     * \qmlmethod var AnnotationDocument::autoColorAdjustment(real strength)
+     * Find a color adjustment that enhances the canvas: it stretches brightness to the full range,
+     * moves the midtones towards middle gray, reduces color casts and adds a little saturation.
+     * Returns an object with \c matrix and \c gamma properties for applyColorAdjustment()
+     * or AnnotationViewport's colorMatrix and gammaAdjustment.
+     * \a strength goes from 0 for no change to 1 for the full adjustment.
+     */
+    Q_INVOKABLE QVariantMap autoColorAdjustment(qreal strength = 1) const;
+
+    /*!
      * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 matrix, real gamma)
      *
      * \brief Apply a color adjustment and combine it with any existing color adjustments.
