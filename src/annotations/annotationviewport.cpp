@@ -259,6 +259,10 @@ public:
         baseImageRescaleTimer->setSingleShot(true);
         baseImageRescaleTimer->setInterval(BaseImageRescaleDelay);
         QObject::connect(baseImageRescaleTimer, &QTimer::timeout, q, [this] {
+            // The first texture is made at the right scale without waiting.
+            if (qFuzzyCompare(wantedBaseImageTextureScale(), baseImageTextureScale)) {
+                return;
+            }
             updateBaseImageTexture = true;
             this->q->update();
         });
@@ -269,6 +273,13 @@ public:
     qreal sceneScale() const
     {
         return QLineF(q->mapToScene({0, 0}), q->mapToScene({1, 0})).length();
+    }
+    qreal wantedBaseImageTextureScale() const
+    {
+        if (!document || !q->window()) {
+            return 0;
+        }
+        return std::min(sceneScale() * q->window()->effectiveDevicePixelRatio(), document->imageDpr());
     }
     void checkViewChanged();
 
@@ -888,8 +899,7 @@ void AnnotationViewportPrivate::checkViewChanged()
         return;
     }
     if (scale != lastSceneScale && document && q->window()) {
-        const qreal textureScale = std::min(scale * q->window()->effectiveDevicePixelRatio(), document->imageDpr());
-        if (!qFuzzyCompare(textureScale, baseImageTextureScale)) {
+        if (!qFuzzyCompare(wantedBaseImageTextureScale(), baseImageTextureScale)) {
             baseImageRescaleTimer->start();
         }
     }
